@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KChart</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body data-market="us">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark" title="KChart · 个人自用 · 美股优先">K</span>
+        <div class="market-switch" id="market-switch" role="group" aria-label="市场总开关"></div>
+        <span class="divider" aria-hidden="true"></span>
+        <span class="active-symbol-code is-empty" id="active-symbol-code">未选择代码</span>
+        <span class="divider" aria-hidden="true"></span>
+        <div class="timeframes" id="timeframes" role="group" aria-label="周期"></div>
+      </div>
+      <div class="topbar-right">
+        <div class="popover-anchor">
+          <button
+            type="button"
+            class="icon-btn"
+            id="layout-btn"
+            title="图表布局（1–3 个视图）"
+            aria-label="图表布局"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-controls="layout-popover"
+          ></button>
+          <div class="layout-popover" id="layout-popover" hidden role="group" aria-label="图表布局选择"></div>
+        </div>
+        <button
+          type="button"
+          class="icon-btn"
+          id="sidebar-toggle"
+          title="自选面板"
+          aria-label="显示或隐藏自选面板"
+          aria-pressed="true"
+        ></button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="rail" id="rail" aria-label="绘图工具栏"></aside>
+
+      <main class="chart-area" id="chart-area">
+        <div class="provider-banner" id="provider-banner" role="status" hidden>
+          <span class="provider-banner-mark" aria-hidden="true">!</span>
+          <div class="provider-banner-text">
+            <strong class="provider-banner-title" id="provider-banner-title"></strong>
+            <span class="provider-banner-hint" id="provider-banner-hint"></span>
+          </div>
+          <button
+            type="button"
+            class="provider-banner-btn"
+            id="provider-banner-retry"
+            title="重新读取 alpaca.json / tiingo.json / massive.json（或环境变量）里的 Key，并重新连接 Alpaca；同时重试历史回填、Tiingo 补充和 Massive 收盘回补"
+          >
+            重新读取 Key 并重连
+          </button>
+        </div>
+        <div class="chart-grid" id="chart-grid" data-layout="one"></div>
+      </main>
+
+      <aside class="sidebar" id="sidebar" aria-label="自选面板">
+        <div class="sidebar-head">
+          <div class="sidebar-title">
+            <h1 id="watchlist-title">美股自选</h1>
+            <span class="tag">独立数据库</span>
+          </div>
+          <button type="button" class="icon-btn icon-btn-sm" id="sidebar-close" title="收起自选" aria-label="收起自选面板"></button>
+        </div>
+
+        <div class="sidebar-meta">
+          <span class="count"><span class="count-num" id="symbol-count">0</span> 个代码</span>
+          <span class="hint" id="watchlist-hint">点击代码放入当前视图</span>
+        </div>
+
+        <form id="add-form" class="add-form" autocomplete="off">
+          <input
+            id="symbol-input"
+            class="input input-code"
+            type="text"
+            maxlength="20"
+            placeholder="代码，如 AAPL"
+            aria-label="代码"
+            spellcheck="false"
+            required
+          />
+          <input id="name-input" class="input" type="text" maxlength="40" placeholder="名称（可选）" aria-label="名称" />
+          <button type="submit" class="btn-primary" id="add-btn">添加到自选</button>
+        </form>
+
+        <div id="error-bar" class="error-bar" role="alert" hidden></div>
+
+        <div class="watchlist-wrap">
+          <ul id="watchlist-list" class="watchlist" aria-label="自选列表"></ul>
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">◇</div>
+            <p class="empty-title" id="empty-text">这个市场的数据库还是空的</p>
+            <p class="empty-sub">在上方输入代码，添加到这里的自选列表。</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="statusbar">
+      <div class="status-left">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="status-market">美股</span>
+        <span class="status-tag">独立数据库</span>
+        <span class="status-db" id="db-path">—</span>
+      </div>
+      <div class="status-right">
+        <span id="status-layout">单图 · 1 视图</span>
+        <span class="status-sep">·</span>
+        <span id="provider-status" class="provider-status" data-state="idle">个人自用 · 行情数据未接入</span>
+      </div>
+    </footer>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

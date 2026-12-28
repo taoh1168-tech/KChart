@@ -1,0 +1,1273 @@
+import { CandlestickSeries, ColorType, createChart, CrosshairMode, HistogramSeries } from 'lightweight-charts';
+import type { CandlestickData, HistogramData, IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
+import { layoutIcon, TOOLS, UI_ICONS } from './icons';
+import type { LayoutId } from './icons';
+
+function byId<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) {
+    throw new Error(`缺少界面元素 #${id}`);
+  }
+  return node as T;
+}
+
+const marketSwitchEl = byId<HTMLDivElement>('market-switch');
+const timeframesEl = byId<HTMLDivElement>('timeframes');
+const activeSymbolCode = byId<HTMLSpanElement>('active-symbol-code');
+const layoutBtn = byId<HTMLButtonElement>('layout-btn');
+const layoutPopover = byId<HTMLDivElement>('layout-popover');
+const sidebarToggle = byId<HTMLButtonElement>('sidebar-toggle');
+const sidebar = byId<HTMLElement>('sidebar');
+const sidebarClose = byId<HTMLButtonElement>('sidebar-close');
+const railEl = byId<HTMLElement>('rail');
+const chartGrid = byId<HTMLDivElement>('chart-grid');
+const watchlistTitle = byId<HTMLHeadingElement>('watchlist-title');
+const symbolCountEl = byId<HTMLSpanElement>('symbol-count');
+const dbPathEl = byId<HTMLSpanElement>('db-path');
+const statusMarketEl = byId<HTMLSpanElement>('status-market');
+const statusLayoutEl = byId<HTMLSpanElement>('status-layout');
+const providerStatusEl = byId<HTMLSpanElement>('provider-status');
+const providerBanner = byId<HTMLDivElement>('provider-banner');
+const providerBannerTitle = byId<HTMLElement>('provider-banner-title');
+const providerBannerHint = byId<HTMLSpanElement>('provider-banner-hint');
+const providerBannerRetry = byId<HTMLButtonElement>('provider-banner-retry');
+const addForm = byId<HTMLFormElement>('add-form');
+const symbolInput = byId<HTMLInputElement>('symbol-input');
+const nameInput = byId<HTMLInputElement>('name-input');
+const addBtn = byId<HTMLButtonElement>('add-btn');
+const errorBar = byId<HTMLDivElement>('error-bar');
+const watchlistList = byId<HTMLUListElement>('watchlist-list');
+const emptyState = byId<HTMLDivElement>('empty-state');
+const emptyText = byId<HTMLParagraphElement>('empty-text');
+
+interface LayoutDef {
+  id: LayoutId;
+  count: 1 | 2 | 3;
+  label: string;
+  hint: string;
+}
+
+const LAYOUTS: LayoutDef[] = [
+  { id: 'one', count: 1, label: '单图', hint: '1 个视图' },
+  { id: 'two-col', count: 2, label: '两列', hint: '左右并排' },
+  { id: 'two-row', count: 2, label: '两行', hint: '上下并排' },
+  { id: 'three-col', count: 3, label: '三列', hint: '三列并排' },
+  { id: 'three-row', count: 3, label: '三行', hint: '三行并排' },
+  { id: 'three-left', count: 3, label: '左大右二', hint: '左侧大图，右侧两小图' },
+  { id: 'three-right', count: 3, label: '左二右大', hint: '左侧两小图，右侧大图' },
+  { id: 'three-top', count: 3, label: '上大下二', hint: '上方大图，下方两小图' },
+  { id: 'three-bottom', count: 3, label: '上二下大', hint: '上方两小图，下方大图' },
+];
+
+const TIMEFRAMES = [
+  { id: '1m', label: '1分', long: '1 分钟' },
+  { id: '5m', label: '5分', long: '5 分钟' },
+  { id: '15m', label: '15分', long: '15 分钟' },
+  { id: '1h', label: '1时', long: '1 小时' },
+  { id: '1D', label: '日线', long: '日线' },
+];
+
+const TF_SECONDS: Record<string, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '1D': 86400,
+};
+
+const SLOTS = ['a', 'b', 'c'];
+const SYMBOL_PLACEHOLDER: Record<string, string> = {
+  us: '代码，如 AAPL',
+  cn: '代码，如 600519',
+  crypto: '代码，如 BTCUSDT',
+};
+
+interface PaneSymbol {
+  symbol: string;
+  name: string;
+}
+
+interface UiPrefs {
+  layout: LayoutId;
+  timeframes: Record<string, string>;
+  sidebarOpen: boolean;
+  panes: Array<PaneSymbol | null>;
+  panesMarket: string | null;
+}
+
+interface PaneView {
+  index: number;
+  slot: string;
+  el: HTMLElement;
+  codeEl: HTMLSpanElement;
+  nameEl: HTMLSpanElement;
+  badgeEl: HTMLSpanElement;
+  tfEl: HTMLButtonElement;
+  tfMenu: HTMLDivElement;
+  clearBtn: HTMLButtonElement;
+  chartEl: HTMLDivElement;
+  coverEl: HTMLDivElement;
+  watermarkEl: HTMLDivElement;
+  overlayEl: HTMLDivElement;
+  overlayTitle: HTMLParagraphElement;
+  overlaySub: HTMLParagraphElement;
+}
+
+interface PaneChart {
+  symbol: string;
+  chart: IChartApi;
+  candles: ISeriesApi<'Candlestick'>;
+  volume: ISeriesApi<'Histogram'>;
+  status: 'loading' | 'ready' | 'empty' | 'error';
+  error: string;
+  renderedTf: string;
+  lastSource: string;
+  needsFit: boolean;
+}
+
+const PREFS_KEY = 'kchart.ui.v1';
+const DEFAULT_PREFS: UiPrefs = {
+  layout: 'one',
+  timeframes: { a: '1m', b: '1m', c: '1m' },
+  sidebarOpen: true,
+  panes: [null, null, null],
+  panesMarket: null,
+};
+const SAVED_SYMBOL_PATTERN = /^[A-Z0-9^][A-Z0-9.\-^=]{0,19}$/;
+
+function validTimeframe(value: unknown): string | null {
+  return typeof value === 'string' && TIMEFRAMES.some((item) => item.id === value) ? value : null;
+}
+
+function parseSavedPanes(value: unknown): Array<PaneSymbol | null> {
+  const out: Array<PaneSymbol | null> = [null, null, null];
+  if (!Array.isArray(value)) {
+    return out;
+  }
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    const item = value[i] as { symbol?: unknown; name?: unknown } | null | undefined;
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    const symbol = typeof item.symbol === 'string' ? item.symbol.trim().toUpperCase() : '';
+    if (!SAVED_SYMBOL_PATTERN.test(symbol)) {
+      continue;
+    }
+    const name = typeof item.name === 'string' ? item.name.slice(0, 40) : '';
+    out[i] = { symbol, name };
+  }
+  return out;
+}
+
+function defaultPrefs(): UiPrefs {
+  return { ...DEFAULT_PREFS, timeframes: { ...DEFAULT_PREFS.timeframes }, panes: [null, null, null] };
+}
+
+function loadPrefs(): UiPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) {
+      return defaultPrefs();
+    }
+    const parsed = JSON.parse(raw) as Partial<UiPrefs> & { timeframe?: unknown };
+    const layout = LAYOUTS.find((item) => item.id === parsed.layout)?.id ?? DEFAULT_PREFS.layout;
+    // 旧版本只有一个全局周期，升级后让三个视图都沿用它。
+    const legacy = validTimeframe(parsed.timeframe) ?? DEFAULT_PREFS.timeframes.a;
+    const saved = parsed.timeframes && typeof parsed.timeframes === 'object' ? parsed.timeframes : {};
+    const timeframes: Record<string, string> = {};
+    for (const slot of SLOTS) {
+      timeframes[slot] = validTimeframe((saved as Record<string, unknown>)[slot]) ?? legacy;
+    }
+    const sidebarOpen = typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : DEFAULT_PREFS.sidebarOpen;
+    const panes = parseSavedPanes(parsed.panes);
+    const panesMarket = typeof parsed.panesMarket === 'string' ? parsed.panesMarket : null;
+    return { layout, timeframes, sidebarOpen, panes, panesMarket };
+  } catch {
+    return defaultPrefs();
+  }
+}
+
+let state: StoreState | null = null;
+let busy = false;
+let prefs: UiPrefs = loadPrefs();
+let panes: Array<PaneSymbol | null> = prefs.panes.map((pane) => (pane ? { ...pane } : null));
+let activeSlot = 0;
+let popoverOpen = false;
+let tfMenuOpen = -1;
+
+const paneViews: PaneView[] = [];
+const paneCharts: Array<PaneChart | null> = [null, null, null];
+const loadTokens = [0, 0, 0];
+const barsCache = new Map<string, BarRow[]>();
+
+function savePrefs(): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // 偏好写不进去时只在本次运行内生效。
+  }
+}
+
+function persistPanes(market?: string): void {
+  prefs.panes = panes.map((pane) => (pane ? { ...pane } : null));
+  prefs.panesMarket = market ?? state?.activeMarket ?? prefs.panesMarket;
+  savePrefs();
+}
+
+// 恢复视图前校验：市场变了或代码已不在自选里，就把对应视图清空。
+function syncPanesWithState(): void {
+  if (!state) {
+    return;
+  }
+  const marketChanged = prefs.panesMarket !== state.activeMarket;
+  const known = new Set(state.symbols.map((row) => row.symbol));
+  let changed = marketChanged;
+  if (marketChanged) {
+    panes = [null, null, null];
+  } else {
+    panes = panes.map((pane) => {
+      if (pane && !known.has(pane.symbol)) {
+        changed = true;
+        return null;
+      }
+      return pane;
+    });
+  }
+  if (changed) {
+    persistPanes(state.activeMarket);
+  }
+}
+
+function showError(message: string): void {
+  errorBar.textContent = message;
+  errorBar.hidden = false;
+}
+
+function clearError(): void {
+  errorBar.textContent = '';
+  errorBar.hidden = true;
+}
+
+function layoutDef(): LayoutDef {
+  return LAYOUTS.find((item) => item.id === prefs.layout) ?? LAYOUTS[0];
+}
+
+function paneTimeframe(slot: string): string {
+  return prefs.timeframes[slot] ?? DEFAULT_PREFS.timeframes.a;
+}
+
+function timeframeLabel(tf: string): string {
+  return TIMEFRAMES.find((item) => item.id === tf)?.label ?? tf;
+}
+
+function timeframeLongLabel(tf: string): string {
+  return TIMEFRAMES.find((item) => item.id === tf)?.long ?? tf;
+}
+
+function activeMarketLabel(): string {
+  const currentState = state;
+  if (!currentState) {
+    return '';
+  }
+  return (
+    currentState.markets.find((market) => market.id === currentState.activeMarket)?.label ??
+    currentState.activeMarket
+  );
+}
+
+/* ---------- 静态部件 ---------- */
+
+function buildRail(): void {
+  railEl.replaceChildren(
+    ...TOOLS.map((tool) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'icon-btn rail-btn';
+      button.dataset.tool = tool.id;
+      button.innerHTML = tool.icon;
+      button.disabled = !tool.enabled;
+      button.title = tool.enabled ? tool.label : `${tool.label}（接入图表后可用）`;
+      button.setAttribute('aria-label', tool.label);
+      if (tool.enabled) {
+        button.setAttribute('aria-pressed', 'true');
+      }
+      return button;
+    }),
+  );
+}
+
+function buildLayoutPopover(): void {
+  const rows = [1, 2, 3].map((count) => {
+    const row = document.createElement('div');
+    row.className = 'layout-row';
+
+    const num = document.createElement('span');
+    num.className = 'layout-row-num';
+    num.textContent = String(count);
+
+    const icons = document.createElement('div');
+    icons.className = 'layout-row-icons';
+
+    for (const def of LAYOUTS.filter((item) => item.count === count)) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'layout-option';
+      button.dataset.layoutOption = def.id;
+      button.innerHTML = layoutIcon(def.id, 26);
+      button.title = `${def.label}（${def.hint}）`;
+      button.setAttribute('aria-label', `${def.label}：${def.hint}`);
+      button.addEventListener('click', () => {
+        setLayout(def.id);
+        togglePopover(false);
+      });
+      icons.append(button);
+    }
+
+    row.append(num, icons);
+    return row;
+  });
+  layoutPopover.replaceChildren(...rows);
+}
+
+function buildPanes(): void {
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    const el = document.createElement('section');
+    el.className = 'chart-pane';
+    el.dataset.slot = SLOTS[i];
+    el.dataset.active = 'false';
+    el.tabIndex = 0;
+    el.hidden = i > 0;
+    el.setAttribute('aria-label', `视图 ${i + 1}`);
+    el.addEventListener('click', () => selectPane(i));
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        selectPane(i);
+      }
+    });
+
+    const head = document.createElement('header');
+    head.className = 'pane-head';
+
+    const symbolWrap = document.createElement('div');
+    symbolWrap.className = 'pane-symbol';
+    const codeEl = document.createElement('span');
+    codeEl.className = 'pane-code is-empty';
+    codeEl.textContent = `视图 ${i + 1}`;
+    const nameEl = document.createElement('span');
+    nameEl.className = 'pane-name';
+    nameEl.hidden = true;
+    symbolWrap.append(codeEl, nameEl);
+
+    const tools = document.createElement('div');
+    tools.className = 'pane-tools';
+    const badgeEl = document.createElement('span');
+    badgeEl.className = 'source-badge';
+    badgeEl.hidden = true;
+    const tfWrap = document.createElement('div');
+    tfWrap.className = 'pane-tf-wrap';
+    const tfEl = document.createElement('button');
+    tfEl.type = 'button';
+    tfEl.className = 'pane-tf';
+    tfEl.textContent = timeframeLabel(paneTimeframe(SLOTS[i]));
+    tfEl.title = '切换此视图的周期';
+    tfEl.setAttribute('aria-haspopup', 'listbox');
+    tfEl.setAttribute('aria-expanded', 'false');
+    const tfMenu = document.createElement('div');
+    tfMenu.className = 'pane-tf-menu';
+    tfMenu.hidden = true;
+    tfMenu.setAttribute('role', 'listbox');
+    tfMenu.setAttribute('aria-label', `视图 ${i + 1} 周期列表`);
+    for (const tf of TIMEFRAMES) {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = 'pane-tf-option';
+      option.dataset.timeframe = tf.id;
+      option.setAttribute('role', 'option');
+      option.textContent = tf.long;
+      option.addEventListener('click', (event) => {
+        event.stopPropagation();
+        setPaneTimeframe(i, tf.id);
+      });
+      tfMenu.append(option);
+    }
+    tfEl.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleTfMenu(i);
+    });
+    tfMenu.addEventListener('click', (event) => {
+      event.stopPropagation();
+    });
+    tfWrap.append(tfEl, tfMenu);
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'icon-btn icon-btn-xs pane-clear';
+    clearBtn.innerHTML = UI_ICONS.close;
+    clearBtn.title = '移除代码';
+    clearBtn.hidden = true;
+    clearBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      panes[i] = null;
+      persistPanes();
+      render();
+    });
+    tools.append(badgeEl, tfWrap, clearBtn);
+    head.append(symbolWrap, tools);
+
+    const body = document.createElement('div');
+    body.className = 'pane-body';
+    const chartEl = document.createElement('div');
+    chartEl.className = 'pane-chart';
+    chartEl.hidden = true;
+    const coverEl = document.createElement('div');
+    coverEl.className = 'pane-cover';
+    const watermarkEl = document.createElement('div');
+    watermarkEl.className = 'pane-watermark is-empty';
+    watermarkEl.textContent = 'KChart';
+    const overlayEl = document.createElement('div');
+    overlayEl.className = 'pane-empty';
+    const overlayTitle = document.createElement('p');
+    overlayTitle.className = 'pane-empty-title';
+    overlayTitle.textContent = '选择一个代码';
+    const overlaySub = document.createElement('p');
+    overlaySub.className = 'pane-empty-sub';
+    overlaySub.textContent = '在右侧自选列表点击代码，即可放入当前视图';
+    overlayEl.append(overlayTitle, overlaySub);
+    coverEl.append(watermarkEl, overlayEl);
+    body.append(chartEl, coverEl);
+
+    el.append(head, body);
+    chartGrid.append(el);
+
+    paneViews.push({
+      index: i,
+      slot: SLOTS[i],
+      el,
+      codeEl,
+      nameEl,
+      badgeEl,
+      tfEl,
+      tfMenu,
+      clearBtn,
+      chartEl,
+      coverEl,
+      watermarkEl,
+      overlayEl,
+      overlayTitle,
+      overlaySub,
+    });
+  }
+}
+
+function syncLayoutUi(): void {
+  const def = layoutDef();
+  layoutBtn.innerHTML = layoutIcon(def.id, 20);
+  statusLayoutEl.textContent = `${def.label} · ${def.count} 视图`;
+  for (const button of layoutPopover.querySelectorAll<HTMLButtonElement>('.layout-option')) {
+    const isActive = button.dataset.layoutOption === def.id;
+    button.classList.toggle('is-active', isActive);
+    button.setAttribute('aria-pressed', String(isActive));
+  }
+}
+
+function togglePopover(open: boolean): void {
+  popoverOpen = open;
+  layoutPopover.hidden = !open;
+  layoutBtn.setAttribute('aria-expanded', String(open));
+}
+
+function closeTfMenu(): void {
+  if (tfMenuOpen < 0) {
+    return;
+  }
+  tfMenuOpen = -1;
+  for (const view of paneViews) {
+    view.tfMenu.hidden = true;
+    view.tfEl.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleTfMenu(index: number): void {
+  const open = tfMenuOpen !== index;
+  closeTfMenu();
+  if (!open) {
+    return;
+  }
+  const view = paneViews[index];
+  if (!view) {
+    return;
+  }
+  tfMenuOpen = index;
+  view.tfMenu.hidden = false;
+  view.tfEl.setAttribute('aria-expanded', 'true');
+}
+
+function setPaneTimeframe(index: number, tfId: string): void {
+  const view = paneViews[index];
+  if (!view) {
+    return;
+  }
+  const slot = view.slot;
+  if (paneTimeframe(slot) === tfId) {
+    closeTfMenu();
+    return;
+  }
+  prefs.timeframes[slot] = tfId;
+  savePrefs();
+  closeTfMenu();
+  render();
+}
+
+/* ---------- 图表 ---------- */
+
+const EASTERN_DATE = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+// 把 UTC 秒换成美东（纽约）日历日：key 用来分组，start 是该日期对应的 UTC 零点（图表日线时间戳）。
+function easternDayOf(time: number): { key: string; start: number } {
+  const parts = EASTERN_DATE.formatToParts(new Date(time * 1000));
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const part of parts) {
+    if (part.type === 'year') {
+      year = part.value;
+    } else if (part.type === 'month') {
+      month = part.value;
+    } else if (part.type === 'day') {
+      day = part.value;
+    }
+  }
+  return {
+    key: `${year}-${month}-${day}`,
+    start: Date.UTC(Number(year), Number(month) - 1, Number(day)) / 1000,
+  };
+}
+
+function aggregateBars(bars: BarRow[], tf: string): BarRow[] {
+  const size = TF_SECONDS[tf] ?? 60;
+  if (size === 60) {
+    return bars;
+  }
+  const out: BarRow[] = [];
+  let lastDayKey = '';
+  let lastDayStart = 0;
+  for (const bar of bars) {
+    let bucket: number;
+    if (tf === '1D') {
+      // 日线按美东交易日分组，避免 UTC 跨日把盘后和次日盘前分错天。
+      const day = easternDayOf(bar.time);
+      if (day.key !== lastDayKey) {
+        lastDayKey = day.key;
+        lastDayStart = day.start;
+      }
+      bucket = lastDayStart;
+    } else {
+      bucket = Math.floor(bar.time / size) * size;
+    }
+    const last = out[out.length - 1];
+    if (last && last.time === bucket) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+      last.volume += bar.volume;
+      last.source = bar.source;
+    } else {
+      out.push({ ...bar, time: bucket });
+    }
+  }
+  return out;
+}
+
+function candlePoint(bar: BarRow): CandlestickData<UTCTimestamp> {
+  return {
+    time: bar.time as UTCTimestamp,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+  };
+}
+
+function volumePoint(bar: BarRow): HistogramData<UTCTimestamp> {
+  return {
+    time: bar.time as UTCTimestamp,
+    value: bar.volume,
+    color: bar.close >= bar.open ? 'rgba(38, 166, 154, 0.4)' : 'rgba(239, 83, 80, 0.4)',
+  };
+}
+
+function destroyPaneChart(index: number): void {
+  loadTokens[index] += 1;
+  const chartState = paneCharts[index];
+  if (chartState) {
+    try {
+      chartState.chart.remove();
+    } catch {
+      // 图表已销毁时忽略。
+    }
+    paneCharts[index] = null;
+  }
+}
+
+function createPaneChart(index: number, symbol: string): PaneChart {
+  const view = paneViews[index];
+  const chart = createChart(view.chartEl, {
+    autoSize: true,
+    layout: {
+      background: { type: ColorType.Solid, color: '#0b1424' },
+      textColor: '#8b9bb8',
+      fontSize: 11,
+      attributionLogo: false,
+    },
+    grid: {
+      vertLines: { color: 'rgba(255, 255, 255, 0.04)' },
+      horzLines: { color: 'rgba(255, 255, 255, 0.04)' },
+    },
+    rightPriceScale: { borderColor: '#1c2942', minimumWidth: 62 },
+    timeScale: { borderColor: '#1c2942', timeVisible: true, secondsVisible: false, rightOffset: 5 },
+    crosshair: { mode: CrosshairMode.Normal },
+  });
+  const candles = chart.addSeries(CandlestickSeries, {
+    upColor: '#26a69a',
+    downColor: '#ef5350',
+    borderVisible: false,
+    wickUpColor: '#26a69a',
+    wickDownColor: '#ef5350',
+  });
+  const volume = chart.addSeries(HistogramSeries, {
+    priceFormat: { type: 'volume' },
+    priceScaleId: 'volume',
+    lastValueVisible: false,
+    priceLineVisible: false,
+  });
+  chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 }, visible: false });
+  const chartState: PaneChart = {
+    symbol,
+    chart,
+    candles,
+    volume,
+    status: 'loading',
+    error: '',
+    renderedTf: paneTimeframe(SLOTS[index]),
+    lastSource: '',
+    needsFit: false,
+  };
+  paneCharts[index] = chartState;
+  return chartState;
+}
+
+function applyChartData(index: number, symbol: string): void {
+  const chartState = paneCharts[index];
+  if (!chartState || chartState.symbol !== symbol) {
+    return;
+  }
+  const raw = barsCache.get(symbol) ?? [];
+  const tf = paneTimeframe(SLOTS[index]);
+  chartState.renderedTf = tf;
+  const bars = aggregateBars(raw, tf);
+  if (bars.length === 0) {
+    chartState.status = 'empty';
+    chartState.lastSource = '';
+    chartState.candles.setData([]);
+    chartState.volume.setData([]);
+    return;
+  }
+  chartState.candles.setData(bars.map(candlePoint));
+  chartState.volume.setData(bars.map(volumePoint));
+  chartState.status = 'ready';
+  chartState.error = '';
+  chartState.lastSource = raw[raw.length - 1]?.source ?? '';
+  chartState.needsFit = true;
+  fitPaneChart(index);
+}
+
+function fitPaneChart(index: number): void {
+  const chartState = paneCharts[index];
+  const view = paneViews[index];
+  if (!chartState || chartState.status !== 'ready' || view.el.hidden) {
+    return;
+  }
+  chartState.needsFit = false;
+  chartState.chart.timeScale().fitContent();
+}
+
+function requestPaneBars(index: number, symbol: string, showLoading: boolean): void {
+  const chartState = paneCharts[index];
+  if (!chartState || chartState.symbol !== symbol) {
+    return;
+  }
+  loadTokens[index] += 1;
+  const token = loadTokens[index];
+  if (showLoading) {
+    chartState.status = 'loading';
+    chartState.error = '';
+  }
+  window.kchart
+    .getBars(symbol, '1m')
+    .then((result) => {
+      if (loadTokens[index] !== token) {
+        return;
+      }
+      const current = paneCharts[index];
+      if (!current || current.symbol !== symbol) {
+        return;
+      }
+      if (!result.ok) {
+        if (current.status !== 'ready') {
+          current.status = 'error';
+          current.error = result.error;
+          renderPanes();
+        }
+        return;
+      }
+      barsCache.set(symbol, result.bars);
+      applyChartData(index, symbol);
+      renderPanes();
+    })
+    .catch((error: unknown) => {
+      if (loadTokens[index] !== token) {
+        return;
+      }
+      const current = paneCharts[index];
+      if (!current || current.symbol !== symbol) {
+        return;
+      }
+      current.status = 'error';
+      current.error = error instanceof Error ? error.message : String(error);
+      renderPanes();
+    });
+}
+
+function emptyHint(provider: ProviderStatus): string {
+  if (
+    provider.state === 'unconfigured' ||
+    provider.state === 'error' ||
+    provider.state === 'reconnecting' ||
+    provider.state === 'connecting'
+  ) {
+    return provider.hint ? `${provider.text} · 处理办法见上方提示` : provider.text;
+  }
+  if (provider.hint) {
+    return '处理办法见上方提示';
+  }
+  return '回填完成后会显示在这里；休市时没有实时 K 线';
+}
+
+interface SourceBadge {
+  cls: string;
+  text: string;
+  title: string;
+}
+
+function sourceBadge(source: string): SourceBadge {
+  switch (source) {
+    case 'alpaca_iex':
+      return {
+        cls: 'is-live',
+        text: 'Alpaca · IEX 实时',
+        title: '来源：Alpaca Basic / IEX 单所的实时 1 分钟 K 线',
+      };
+    case 'alpaca_sip':
+      return {
+        cls: 'is-delayed',
+        text: 'Alpaca · SIP（15 分钟延迟）',
+        title: '来源：Alpaca Basic / 全市场 SIP 历史 K 线（免费层延迟 15 分钟可取）',
+      };
+    case 'tiingo_24x5':
+      return {
+        cls: 'is-tiingo',
+        text: 'Tiingo · 24x5 衍生',
+        title: '来源：Tiingo Starter / 24x5 多场所衍生 1 分钟 K 线（参考价，不是合并 NBBO，不能当成交价依据）',
+      };
+    case 'tiingo_iex':
+      return {
+        cls: 'is-tiingo',
+        text: 'Tiingo · IEX',
+        title: '来源：Tiingo Starter / IEX 单所 1 分钟历史 K 线',
+      };
+    case 'massive_sip':
+      return {
+        cls: 'is-massive',
+        text: 'Massive · 全市场收盘',
+        title: '来源：Massive Basic / 全市场 SIP 1 分钟 K 线（美东 20:15 后的收盘回补数据）',
+      };
+    default:
+      return { cls: 'is-delayed', text: source, title: `来源：${source}` };
+  }
+}
+
+function renderProviderBanner(market: string, provider: ProviderStatus): void {
+  const show =
+    market === 'us' &&
+    (provider.state === 'unconfigured' ||
+      provider.state === 'error' ||
+      provider.state === 'reconnecting' ||
+      provider.hint !== '');
+  if (!show) {
+    providerBanner.hidden = true;
+    return;
+  }
+  const tone = provider.state === 'error' || provider.state === 'unconfigured' ? 'error' : 'warn';
+  providerBanner.hidden = false;
+  providerBanner.dataset.tone = tone;
+  providerBannerTitle.textContent = provider.text;
+  providerBannerHint.textContent = provider.hint;
+  providerBannerHint.hidden = !provider.hint;
+  providerBannerRetry.disabled = busy;
+  providerBannerRetry.textContent = busy ? '重连中…' : '重新读取 Key 并重连';
+}
+
+function renderPanes(): void {
+  const def = layoutDef();
+  chartGrid.dataset.layout = def.id;
+  const provider: ProviderStatus = state?.provider ?? {
+    state: 'idle',
+    text: '',
+    hint: '',
+    liveSymbols: [],
+    maxLive: 30,
+  };
+
+  for (let i = 0; i < paneViews.length; i += 1) {
+    const view = paneViews[i];
+    const visible = i < def.count;
+    const wasHidden = view.el.hidden;
+    view.el.hidden = !visible;
+    view.el.dataset.active = String(i === activeSlot);
+    const pane = panes[i] ?? null;
+    const viewTf = paneTimeframe(view.slot);
+
+    if (!pane) {
+      destroyPaneChart(i);
+    } else if (paneCharts[i]?.symbol !== pane.symbol) {
+      destroyPaneChart(i);
+      createPaneChart(i, pane.symbol);
+      requestPaneBars(i, pane.symbol, true);
+    } else {
+      const chartState = paneCharts[i];
+      if (chartState && chartState.status === 'ready' && chartState.renderedTf !== viewTf) {
+        applyChartData(i, pane.symbol);
+      }
+    }
+
+    const chartState = paneCharts[i];
+
+    view.codeEl.className = pane ? 'pane-code' : 'pane-code is-empty';
+    view.codeEl.textContent = pane ? pane.symbol : `视图 ${i + 1}`;
+    view.nameEl.textContent = pane?.name ?? '';
+    view.nameEl.hidden = !pane?.name;
+    view.tfEl.textContent = timeframeLabel(viewTf);
+    view.tfEl.title = `切换视图 ${i + 1} 的周期（当前：${timeframeLongLabel(viewTf)}）`;
+    view.tfEl.setAttribute('aria-label', `视图 ${i + 1} 周期：${timeframeLongLabel(viewTf)}，点击切换`);
+    if (tfMenuOpen === i && (!visible || !pane)) {
+      closeTfMenu();
+    }
+    for (const option of view.tfMenu.querySelectorAll<HTMLButtonElement>('.pane-tf-option')) {
+      const selected = option.dataset.timeframe === viewTf;
+      option.classList.toggle('is-active', selected);
+      option.setAttribute('aria-selected', String(selected));
+    }
+    view.clearBtn.hidden = !pane;
+    view.clearBtn.setAttribute('aria-label', `从视图 ${i + 1} 移除 ${pane?.symbol ?? ''}`);
+    view.el.setAttribute('aria-label', `视图 ${i + 1}${pane ? `：${pane.symbol}` : ''}`);
+
+    const source = chartState?.status === 'ready' ? chartState.lastSource : '';
+    const overLimit =
+      pane !== null &&
+      state?.activeMarket === 'us' &&
+      provider.liveSymbols.length > 0 &&
+      !provider.liveSymbols.includes(pane.symbol);
+    if (pane && overLimit) {
+      view.badgeEl.hidden = false;
+      view.badgeEl.className = 'source-badge is-warn';
+      view.badgeEl.textContent = '超出实时上限 · 仅历史';
+      view.badgeEl.title = `「${pane.symbol}」不在前 ${provider.maxLive} 个实时代码里，只回填历史 K 线，不接收实时行情。删除部分自选代码后，后面的代码会自动开始实时。`;
+    } else if (source) {
+      const badge = sourceBadge(source);
+      view.badgeEl.hidden = false;
+      view.badgeEl.className = `source-badge ${badge.cls}`;
+      view.badgeEl.textContent = badge.text;
+      view.badgeEl.title = badge.title;
+    } else {
+      view.badgeEl.hidden = true;
+      view.badgeEl.textContent = '';
+      view.badgeEl.title = '';
+    }
+
+    const showChart = chartState !== null && chartState.status === 'ready';
+    view.chartEl.hidden = chartState === null;
+    view.coverEl.hidden = showChart || !visible;
+    view.watermarkEl.hidden = showChart;
+    view.overlayEl.hidden = showChart;
+    view.watermarkEl.className = pane ? 'pane-watermark' : 'pane-watermark is-empty';
+    view.watermarkEl.textContent = pane ? pane.symbol : 'KChart';
+    if (showChart && chartState) {
+      if (wasHidden && visible) {
+        chartState.needsFit = true;
+      }
+      if (chartState.needsFit) {
+        const target = chartState;
+        window.setTimeout(() => {
+          if (paneCharts[i] === target) {
+            fitPaneChart(i);
+          }
+        }, 80);
+      }
+    }
+
+    if (!pane) {
+      view.overlayTitle.textContent = '选择一个代码';
+      view.overlaySub.textContent = '在右侧自选列表点击代码，即可放入当前视图';
+    } else if (chartState === null || chartState.status === 'loading') {
+      view.overlayTitle.textContent = '加载中…';
+      view.overlaySub.textContent = `${pane.symbol} · ${timeframeLongLabel(viewTf)} · 正在回填历史`;
+    } else if (chartState.status === 'error') {
+      view.overlayTitle.textContent = '加载 K 线失败';
+      view.overlaySub.textContent = chartState.error;
+    } else if (chartState.status === 'empty') {
+      view.overlayTitle.textContent = `还没有 ${timeframeLongLabel(viewTf)} K 线`;
+      view.overlaySub.textContent = emptyHint(provider);
+    }
+  }
+}
+
+function handleLiveBar(payload: BarEvent): void {
+  const { symbol, bar } = payload;
+  const cached = barsCache.get(symbol);
+  if (!cached) {
+    return;
+  }
+  const last = cached[cached.length - 1];
+  if (!last || bar.time > last.time) {
+    cached.push(bar);
+  } else if (bar.time === last.time) {
+    cached[cached.length - 1] = bar;
+  } else {
+    const index = cached.findIndex((item) => item.time === bar.time);
+    if (index < 0) {
+      return;
+    }
+    cached[index] = bar;
+  }
+
+  let touched = false;
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    const pane = panes[i];
+    const chartState = paneCharts[i];
+    if (!pane || pane.symbol !== symbol || !chartState || chartState.status !== 'ready') {
+      continue;
+    }
+    const bars = aggregateBars(cached, paneTimeframe(SLOTS[i]));
+    const lastBar = bars[bars.length - 1];
+    if (!lastBar) {
+      continue;
+    }
+    chartState.candles.update(candlePoint(lastBar));
+    chartState.volume.update(volumePoint(lastBar));
+    chartState.lastSource = bar.source;
+    touched = true;
+  }
+  if (touched) {
+    renderPanes();
+  }
+}
+
+function handleBarsRefreshed(payload: BarsRefreshedEvent): void {
+  const { symbol } = payload;
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    const pane = panes[i];
+    const chartState = paneCharts[i];
+    if (!pane || pane.symbol !== symbol || !chartState) {
+      continue;
+    }
+    requestPaneBars(i, symbol, chartState.status !== 'ready');
+  }
+}
+
+/* ---------- 渲染 ---------- */
+
+function renderSidebar(currentState: StoreState): void {
+  const activeLabel = activeMarketLabel();
+
+  sidebar.hidden = !prefs.sidebarOpen;
+  sidebarToggle.setAttribute('aria-pressed', String(prefs.sidebarOpen));
+
+  watchlistTitle.textContent = `${activeLabel}自选`;
+  symbolCountEl.textContent = String(currentState.symbols.length);
+  dbPathEl.textContent = currentState.dbPath;
+  dbPathEl.title = currentState.dbPath;
+  statusMarketEl.textContent = activeLabel;
+  symbolInput.placeholder = SYMBOL_PLACEHOLDER[currentState.activeMarket] ?? '代码';
+
+  const assigned = new Set(
+    panes.filter((pane): pane is PaneSymbol => pane !== null).map((pane) => pane.symbol),
+  );
+
+  watchlistList.replaceChildren(
+    ...currentState.symbols.map((row) => {
+      const li = document.createElement('li');
+      li.className = 'wl-row';
+      li.dataset.symbol = row.symbol;
+
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'wl-main';
+      main.title = `放入视图 ${activeSlot + 1}`;
+      const code = document.createElement('span');
+      code.className = 'wl-code';
+      code.textContent = row.symbol;
+      const name = document.createElement('span');
+      name.className = 'wl-name';
+      name.textContent = row.name || '';
+      main.append(code, name);
+      if (assigned.has(row.symbol)) {
+        const dot = document.createElement('span');
+        dot.className = 'wl-dot';
+        dot.title = '已在视图中';
+        main.append(dot);
+      }
+      main.addEventListener('click', () => {
+        panes[activeSlot] = { symbol: row.symbol, name: row.name };
+        persistPanes();
+        render();
+      });
+
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'icon-btn icon-btn-xs wl-del';
+      del.innerHTML = UI_ICONS.trash;
+      del.title = `删除 ${row.symbol}`;
+      del.setAttribute('aria-label', `删除 ${row.symbol}`);
+      del.disabled = busy;
+      del.addEventListener('click', () => {
+        void run(() => window.kchart.removeSymbol(row.symbol)).then((ok) => {
+          if (!ok) {
+            return;
+          }
+          let changed = false;
+          panes = panes.map((pane) => {
+            if (pane && pane.symbol === row.symbol) {
+              changed = true;
+              return null;
+            }
+            return pane;
+          });
+          if (changed) {
+            persistPanes();
+            render();
+          }
+        });
+      });
+
+      li.append(main, del);
+      return li;
+    }),
+  );
+
+  emptyState.hidden = currentState.symbols.length > 0;
+  emptyText.textContent = `${activeLabel}的数据库还是空的`;
+
+  addBtn.disabled = busy;
+  symbolInput.disabled = busy;
+  nameInput.disabled = busy;
+  document.body.classList.toggle('busy', busy);
+}
+
+function render(): void {
+  if (!state) {
+    return;
+  }
+  const currentState = state;
+  document.body.dataset.market = currentState.activeMarket;
+
+  marketSwitchEl.replaceChildren(
+    ...currentState.markets.map((market) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'market-btn';
+      button.dataset.market = market.id;
+      button.textContent = market.label;
+      button.setAttribute('aria-pressed', String(market.id === currentState.activeMarket));
+      button.disabled = busy;
+      button.addEventListener('click', () => {
+        if (market.id === currentState.activeMarket) {
+          return;
+        }
+        barsCache.clear();
+        panes = [null, null, null];
+        activeSlot = 0;
+        persistPanes(market.id);
+        void run(() => window.kchart.switchMarket(market.id));
+      });
+      return button;
+    }),
+  );
+
+  const activeTf = paneTimeframe(SLOTS[activeSlot]);
+  timeframesEl.title = `切换视图 ${activeSlot + 1} 的周期`;
+  timeframesEl.replaceChildren(
+    ...TIMEFRAMES.map((tf) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'tf-btn';
+      button.dataset.timeframe = tf.id;
+      button.textContent = tf.label;
+      button.title = `把视图 ${activeSlot + 1} 切换为 ${tf.long}`;
+      button.setAttribute('aria-pressed', String(tf.id === activeTf));
+      button.addEventListener('click', () => {
+        setPaneTimeframe(activeSlot, tf.id);
+      });
+      return button;
+    }),
+  );
+
+  const activePane = panes[activeSlot];
+  activeSymbolCode.textContent = activePane ? activePane.symbol : '未选择代码';
+  activeSymbolCode.classList.toggle('is-empty', !activePane);
+  activeSymbolCode.title = activePane?.name || '';
+
+  const provider = currentState.provider;
+  if (currentState.activeMarket === 'us') {
+    providerStatusEl.textContent = `个人自用 · ${provider.text || 'Alpaca 待连接'}`;
+    providerStatusEl.dataset.state = provider.state;
+    providerStatusEl.title = provider.hint ? `${provider.text}。${provider.hint}` : provider.text;
+  } else {
+    providerStatusEl.textContent = '个人自用 · 行情数据未接入';
+    providerStatusEl.dataset.state = 'idle';
+    providerStatusEl.title = '';
+  }
+  renderProviderBanner(currentState.activeMarket, provider);
+
+  renderPanes();
+  renderSidebar(currentState);
+  syncLayoutUi();
+}
+
+function selectPane(index: number): void {
+  if (activeSlot === index) {
+    return;
+  }
+  activeSlot = index;
+  render();
+}
+
+function setLayout(id: LayoutId): void {
+  const def = LAYOUTS.find((item) => item.id === id);
+  if (!def) {
+    return;
+  }
+  prefs.layout = id;
+  activeSlot = Math.min(activeSlot, def.count - 1);
+  savePrefs();
+  render();
+}
+
+/* ---------- 与主进程交互 ---------- */
+
+async function run(action: () => Promise<KChartResult>): Promise<boolean> {
+  if (busy) {
+    return false;
+  }
+  busy = true;
+  render();
+  let ok = false;
+  try {
+    const result = await action();
+    if (result.ok) {
+      clearError();
+      state = result.state;
+      syncPanesWithState();
+      ok = true;
+    } else {
+      showError(result.error);
+    }
+  } catch (error) {
+    showError(error instanceof Error ? error.message : String(error));
+  }
+  busy = false;
+  render();
+  return ok;
+}
+
+addForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const symbol = symbolInput.value.trim();
+  if (!symbol) {
+    showError('请先输入代码。');
+    symbolInput.focus();
+    return;
+  }
+  void run(() => window.kchart.addSymbol(symbol, nameInput.value.trim())).then((ok) => {
+    if (ok) {
+      symbolInput.value = '';
+      nameInput.value = '';
+      symbolInput.focus();
+    }
+  });
+});
+
+providerBannerRetry.addEventListener('click', () => {
+  void run(() => window.kchart.reconnectProvider());
+});
+
+layoutBtn.addEventListener('click', (event) => {
+  event.stopPropagation();
+  closeTfMenu();
+  togglePopover(!popoverOpen);
+});
+
+document.addEventListener('click', (event) => {
+  closeTfMenu();
+  if (!popoverOpen) {
+    return;
+  }
+  const target = event.target as Node | null;
+  if (target && (layoutPopover.contains(target) || layoutBtn.contains(target))) {
+    return;
+  }
+  togglePopover(false);
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') {
+    return;
+  }
+  if (popoverOpen) {
+    togglePopover(false);
+  }
+  closeTfMenu();
+});
+
+sidebarToggle.addEventListener('click', () => {
+  prefs.sidebarOpen = !prefs.sidebarOpen;
+  savePrefs();
+  render();
+});
+
+sidebarClose.addEventListener('click', () => {
+  prefs.sidebarOpen = false;
+  savePrefs();
+  render();
+});
+
+buildRail();
+buildLayoutPopover();
+buildPanes();
+sidebarToggle.innerHTML = UI_ICONS.sidebar;
+sidebarClose.innerHTML = UI_ICONS.close;
+
+window.kchart.onBar(handleLiveBar);
+window.kchart.onBarsRefreshed(handleBarsRefreshed);
+window.kchart.onProviderStatus((status) => {
+  if (state) {
+    state.provider = status;
+    render();
+  }
+});
+
+void run(() => window.kchart.getState());

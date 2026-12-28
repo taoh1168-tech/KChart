@@ -1,0 +1,26 @@
+{
+  "name": "kchart",
+  "productName": "KChart",
+  "version": "0.1.0",
+  "description": "KChart — 个人自用的交易桌面应用（第一阶段）",
+  "private": true,
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "build:node": "tsc -p tsconfig.node.json",
+    "build:web": "vite build",
+    "build": "npm run build:node && npm run build:web",
+    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
+    "start": "electron .",
+    "dev:web": "vite",
+    "dev:app": "electron ."
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  },
+  "dependencies": {
+    "lightweight-charts": "^5.4.0"
+  }
+}

@@ -100,13 +100,6 @@ input {
   transition: background-color 160ms ease, color 160ms ease;
 }
 
-.divider {
-  width: 1px;
-  height: 20px;
-  flex: none;
-  background: var(--line);
-}
-
 .market-switch {
   display: inline-flex;
   padding: 3px;
@@ -143,53 +136,6 @@ input {
 .market-btn:disabled {
   opacity: 0.55;
   cursor: default;
-}
-
-.active-symbol-code {
-  padding: 0 2px;
-  font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  white-space: nowrap;
-}
-
-.active-symbol-code.is-empty {
-  color: var(--faint);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  letter-spacing: 0;
-}
-
-.timeframes {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.tf-btn {
-  padding: 4px 9px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12.5px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.tf-btn:hover:not([aria-pressed="true"]) {
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--text);
-}
-
-.tf-btn[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 700;
 }
 
 .icon-btn {
@@ -525,22 +471,42 @@ input {
 
 .pane-symbol {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
 .pane-code {
+  width: 10ch;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text);
   font-family: Consolas, "Cascadia Mono", "Courier New", monospace;
   font-size: 13.5px;
   font-weight: 700;
   letter-spacing: 0.04em;
   white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.pane-code.is-empty {
+.pane-code:hover:not(:focus) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--line);
+}
+
+.pane-code:focus {
+  background: var(--panel-2);
+  border-color: var(--accent);
+  outline: none;
+}
+
+.pane-code::placeholder {
   color: var(--faint);
-  font-family: inherit;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   font-size: 12px;
   font-weight: 500;
   letter-spacing: 0;
@@ -1071,7 +1037,6 @@ input {
 
 /* 键盘焦点 */
 .market-btn:focus-visible,
-.tf-btn:focus-visible,
 .provider-banner-btn:focus-visible,
 .pane-tf:focus-visible,
 .pane-tf-option:focus-visible,

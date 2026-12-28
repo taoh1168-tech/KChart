@@ -12,8 +12,6 @@ function byId<T extends HTMLElement>(id: string): T {
 }
 
 const marketSwitchEl = byId<HTMLDivElement>('market-switch');
-const timeframesEl = byId<HTMLDivElement>('timeframes');
-const activeSymbolCode = byId<HTMLSpanElement>('active-symbol-code');
 const layoutBtn = byId<HTMLButtonElement>('layout-btn');
 const layoutPopover = byId<HTMLDivElement>('layout-popover');
 const sidebarToggle = byId<HTMLButtonElement>('sidebar-toggle');
@@ -99,7 +97,7 @@ interface PaneView {
   index: number;
   slot: string;
   el: HTMLElement;
-  codeEl: HTMLSpanElement;
+  codeInput: HTMLInputElement;
   nameEl: HTMLSpanElement;
   badgeEl: HTMLSpanElement;
   tfEl: HTMLButtonElement;
@@ -340,6 +338,9 @@ function buildPanes(): void {
     el.setAttribute('aria-label', `视图 ${i + 1}`);
     el.addEventListener('click', () => selectPane(i));
     el.addEventListener('keydown', (event) => {
+      if (event.target !== el) {
+        return;
+      }
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         selectPane(i);
@@ -351,13 +352,32 @@ function buildPanes(): void {
 
     const symbolWrap = document.createElement('div');
     symbolWrap.className = 'pane-symbol';
-    const codeEl = document.createElement('span');
-    codeEl.className = 'pane-code is-empty';
-    codeEl.textContent = `视图 ${i + 1}`;
+    const codeInput = document.createElement('input');
+    codeInput.type = 'text';
+    codeInput.className = 'pane-code';
+    codeInput.maxLength = 20;
+    codeInput.placeholder = '输入代码';
+    codeInput.spellcheck = false;
+    codeInput.autocomplete = 'off';
+    codeInput.setAttribute('aria-label', `视图 ${i + 1} 的代码，输入后按回车显示`);
+    codeInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        commitPaneSymbol(i);
+        codeInput.blur();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        codeInput.value = panes[i]?.symbol ?? '';
+        codeInput.blur();
+      }
+    });
+    codeInput.addEventListener('blur', () => {
+      commitPaneSymbol(i);
+    });
     const nameEl = document.createElement('span');
     nameEl.className = 'pane-name';
     nameEl.hidden = true;
-    symbolWrap.append(codeEl, nameEl);
+    symbolWrap.append(codeInput, nameEl);
 
     const tools = document.createElement('div');
     tools.className = 'pane-tools';
@@ -443,7 +463,7 @@ function buildPanes(): void {
       index: i,
       slot: SLOTS[i],
       el,
-      codeEl,
+      codeInput,
       nameEl,
       badgeEl,
       tfEl,
@@ -857,8 +877,13 @@ function renderPanes(): void {
 
     const chartState = paneCharts[i];
 
-    view.codeEl.className = pane ? 'pane-code' : 'pane-code is-empty';
-    view.codeEl.textContent = pane ? pane.symbol : `视图 ${i + 1}`;
+    if (document.activeElement !== view.codeInput) {
+      view.codeInput.value = pane ? pane.symbol : '';
+    }
+    view.codeInput.style.width = `${Math.max(pane ? pane.symbol.length : 0, view.codeInput.value.length, 8) + 2}ch`;
+    view.codeInput.title = pane
+      ? `${pane.name ? `${pane.name} · ` : ''}输入代码后按回车，切换到其他标的`
+      : '输入代码后按回车，在这个视图里显示';
     view.nameEl.textContent = pane?.name ?? '';
     view.nameEl.hidden = !pane?.name;
     view.tfEl.textContent = timeframeLabel(viewTf);
@@ -922,7 +947,7 @@ function renderPanes(): void {
 
     if (!pane) {
       view.overlayTitle.textContent = '选择一个代码';
-      view.overlaySub.textContent = '在右侧自选列表点击代码，即可放入当前视图';
+      view.overlaySub.textContent = '在视图顶部输入代码后按回车，或在右侧自选列表点击代码';
     } else if (chartState === null || chartState.status === 'loading') {
       view.overlayTitle.textContent = '加载中…';
       view.overlaySub.textContent = `${pane.symbol} · ${timeframeLongLabel(viewTf)} · 正在回填历史`;
@@ -1108,29 +1133,6 @@ function render(): void {
     }),
   );
 
-  const activeTf = paneTimeframe(SLOTS[activeSlot]);
-  timeframesEl.title = `切换视图 ${activeSlot + 1} 的周期`;
-  timeframesEl.replaceChildren(
-    ...TIMEFRAMES.map((tf) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'tf-btn';
-      button.dataset.timeframe = tf.id;
-      button.textContent = tf.label;
-      button.title = `把视图 ${activeSlot + 1} 切换为 ${tf.long}`;
-      button.setAttribute('aria-pressed', String(tf.id === activeTf));
-      button.addEventListener('click', () => {
-        setPaneTimeframe(activeSlot, tf.id);
-      });
-      return button;
-    }),
-  );
-
-  const activePane = panes[activeSlot];
-  activeSymbolCode.textContent = activePane ? activePane.symbol : '未选择代码';
-  activeSymbolCode.classList.toggle('is-empty', !activePane);
-  activeSymbolCode.title = activePane?.name || '';
-
   const provider = currentState.provider;
   if (currentState.activeMarket === 'us') {
     providerStatusEl.textContent = `个人自用 · ${provider.text || 'Alpaca 待连接'}`;
@@ -1154,6 +1156,48 @@ function selectPane(index: number): void {
   }
   activeSlot = index;
   render();
+}
+
+/** 提交视图里的代码输入框：已在自选里就直接显示；不在自选里就先加入自选再显示。 */
+function commitPaneSymbol(index: number): void {
+  const view = paneViews[index];
+  if (!view || busy) {
+    return;
+  }
+  const current = panes[index]?.symbol ?? '';
+  const symbol = view.codeInput.value.trim().toUpperCase();
+  if (symbol === current) {
+    view.codeInput.value = current;
+    return;
+  }
+  if (!SAVED_SYMBOL_PATTERN.test(symbol)) {
+    if (symbol) {
+      showError('代码格式不对：只允许字母、数字、点、短横线、^、=，长度 1–20 位，例如 AAPL、600519、BTCUSDT。');
+    }
+    view.codeInput.value = current;
+    return;
+  }
+  clearError();
+  const known = state?.symbols.find((row) => row.symbol === symbol);
+  if (known) {
+    panes[index] = { symbol: known.symbol, name: known.name };
+    persistPanes();
+    render();
+    return;
+  }
+  // 不在自选里：先加入自选（会触发历史回填与实时订阅），成功后再放进这个视图。
+  const before = panes[index];
+  void run(() => window.kchart.addSymbol(symbol, '')).then((ok) => {
+    if (!ok) {
+      renderPanes();
+      return;
+    }
+    if (panes[index] === before) {
+      panes[index] = { symbol, name: '' };
+      persistPanes();
+      render();
+    }
+  });
 }
 
 function setLayout(id: LayoutId): void {

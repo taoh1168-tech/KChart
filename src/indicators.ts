@@ -79,7 +79,26 @@ export interface IndicatorBox {
   borderColor?: string;
 }
 
-/** 指标输出声明：画在主图还是副图，有哪些线或柱，以及辅助水平线、信号标记、填色和箱体。 */
+export type IndicatorTablePosition = 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right';
+
+/** 表格单元格（对应 table.cell）；col / row 从 0 开始。 */
+export interface IndicatorTableCell {
+  col: number;
+  row: number;
+  text: string;
+  textColor?: string;
+  bgColor?: string;
+}
+
+/** 画在窗格角落的表格（对应 table.new + table.cell），只表示最后一个状态。 */
+export interface IndicatorTable {
+  position: IndicatorTablePosition;
+  columns: number;
+  rows: number;
+  cells: IndicatorTableCell[];
+}
+
+/** 指标输出声明：画在主图还是副图，有哪些线或柱，以及辅助水平线、信号标记、填色、箱体和表格。 */
 export interface IndicatorOutput {
   pane: IndicatorPane;
   series: IndicatorSeriesDecl[];
@@ -87,6 +106,7 @@ export interface IndicatorOutput {
   markers?: IndicatorMarker[];
   fills?: IndicatorFill[];
   boxes?: IndicatorBox[];
+  table?: IndicatorTable;
 }
 
 export interface IndicatorParam {
@@ -949,6 +969,13 @@ export const FORBIDDEN_IN_CODE =
 
 const MAX_PARAM_DEFS = 20;
 const MAX_OUTPUT_SERIES = 12;
+const MAX_OUTPUT_TABLE_ROWS = 20;
+const MAX_OUTPUT_TABLE_COLS = 8;
+const MAX_OUTPUT_TABLE_CELLS = 100;
+const MAX_TABLE_TEXT = 12;
+const TABLE_POSITIONS: ReadonlyArray<IndicatorTablePosition> = ['top_left', 'top_right', 'bottom_left', 'bottom_right'];
+/** 多周期数据（request.security + input.timeframe）支持的 Pine 周期；1 表示当前图表周期。 */
+export const SUPPORTED_TIMEFRAMES: ReadonlyArray<string> = ['1', '5', '15', '60', '240', '1D'];
 const MAX_OUTPUT_LEVELS = 10;
 const MAX_OUTPUT_MARKERS = 200;
 const MAX_OUTPUT_FILLS = 8;
@@ -1241,5 +1268,163 @@ export function validateIndicatorOutput(raw: unknown, bars: readonly IndicatorBa
   if (boxes.length > 0) {
     output.boxes = boxes;
   }
+  if (obj.table && typeof obj.table === 'object' && !Array.isArray(obj.table)) {
+    const tr = obj.table as Record<string, unknown>;
+    const columns = finite(tr.columns) ? Math.trunc(tr.columns) : 0;
+    const rows = finite(tr.rows) ? Math.trunc(tr.rows) : 0;
+    if (columns >= 1 && columns <= MAX_OUTPUT_TABLE_COLS && rows >= 1 && rows <= MAX_OUTPUT_TABLE_ROWS) {
+      const position = TABLE_POSITIONS.includes(tr.position as IndicatorTablePosition)
+        ? (tr.position as IndicatorTablePosition)
+        : 'top_right';
+      // 同一个格子写多次时，后写的生效（和 Pine 的 table.cell 一致）。
+      const cellByKey = new Map<string, IndicatorTableCell>();
+      if (Array.isArray(tr.cells)) {
+        for (const item of tr.cells) {
+          if (cellByKey.size >= MAX_OUTPUT_TABLE_CELLS) {
+            break;
+          }
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            continue;
+          }
+          const cr = item as Record<string, unknown>;
+          if (!finite(cr.col) || !finite(cr.row)) {
+            continue;
+          }
+          const col = Math.trunc(cr.col);
+          const row = Math.trunc(cr.row);
+          if (col < 0 || col >= columns || row < 0 || row >= rows) {
+            continue;
+          }
+          if (typeof cr.text !== 'string' && !finite(cr.text)) {
+            continue;
+          }
+          const text = String(cr.text).trim().slice(0, MAX_TABLE_TEXT);
+          if (!text) {
+            continue;
+          }
+          const cell: IndicatorTableCell = { col, row, text };
+          if (typeof cr.textColor === 'string' && COLOR_RE.test(cr.textColor)) {
+            cell.textColor = cr.textColor;
+          }
+          if (typeof cr.bgColor === 'string' && COLOR_RE.test(cr.bgColor)) {
+            cell.bgColor = cr.bgColor;
+          }
+          cellByKey.set(`${col}:${row}`, cell);
+        }
+      }
+      const cells = [...cellByKey.values()].sort((a, b) => a.row - b.row || a.col - b.col);
+      output.table = { position, columns, rows, cells };
+    }
+  }
   return { ok: true, output };
+}
+
+/** 从生成代码的 TIMEFRAMES 声明里读出可用周期和不支持的周期。 */
+function scanTimeframes(code: string): { timeframes: string[]; unsupported: string[] } {
+  const timeframes: string[] = [];
+  const unsupported: string[] = [];
+  if (typeof code !== 'string') {
+    return { timeframes, unsupported };
+  }
+  const match = code.match(/const\s+TIMEFRAMES\s*=\s*\[([^\]]*)\]/);
+  if (!match) {
+    return { timeframes, unsupported };
+  }
+  for (const quoted of match[1].matchAll(/['"]([^'"]+)['"]/g)) {
+    const tf = quoted[1].trim();
+    if (!tf) {
+      continue;
+    }
+    if (!SUPPORTED_TIMEFRAMES.includes(tf)) {
+      if (!unsupported.includes(tf)) {
+        unsupported.push(tf);
+      }
+    } else if (!timeframes.includes(tf)) {
+      timeframes.push(tf);
+    }
+  }
+  return { timeframes, unsupported };
+}
+
+/** 从生成代码里读取 TIMEFRAMES 声明，只保留支持的周期。 */
+export function parseTimeframes(code: string): string[] {
+  return scanTimeframes(code).timeframes;
+}
+
+/** 返回 TIMEFRAMES 的提示文字：列出被忽略的不支持周期，给界面显示。 */
+export function timeframeWarnings(code: string): string[] {
+  const { unsupported } = scanTimeframes(code);
+  return unsupported.length > 0 ? [`不支持的周期已忽略：${unsupported.join('、')}`] : [];
+}
+
+const EASTERN_DATE = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const TIMEFRAME_SECONDS: Record<string, number> = {
+  '5': 300,
+  '15': 900,
+  '60': 3600,
+  '240': 14400,
+};
+
+/**
+ * 用 1 分钟 K 线合成指定 Pine 周期的高周期 K 线（给 request.security 用）。
+ * '1' 直接返回当前图表 K 线；'1D' 按美东交易日分组；不支持的周期返回 null。
+ */
+export function barsForTimeframe(
+  bars1m: ReadonlyArray<IndicatorBar>,
+  chartBars: ReadonlyArray<IndicatorBar>,
+  pineTf: string,
+): IndicatorBar[] | null {
+  if (pineTf === '1') {
+    return chartBars.slice();
+  }
+  const size = TIMEFRAME_SECONDS[pineTf];
+  const daily = pineTf === '1D';
+  if (!daily && !size) {
+    return null;
+  }
+  const out: IndicatorBar[] = [];
+  let lastDayKey = '';
+  let lastDayStart = 0;
+  for (const bar of bars1m) {
+    let bucket: number;
+    if (daily) {
+      const parts = EASTERN_DATE.formatToParts(new Date(bar.time * 1000));
+      let year = '';
+      let month = '';
+      let day = '';
+      for (const part of parts) {
+        if (part.type === 'year') {
+          year = part.value;
+        } else if (part.type === 'month') {
+          month = part.value;
+        } else if (part.type === 'day') {
+          day = part.value;
+        }
+      }
+      const key = `${year}-${month}-${day}`;
+      if (key !== lastDayKey) {
+        lastDayKey = key;
+        lastDayStart = Date.UTC(Number(year), Number(month) - 1, Number(day)) / 1000;
+      }
+      bucket = lastDayStart;
+    } else {
+      bucket = Math.floor(bar.time / size) * size;
+    }
+    const last = out[out.length - 1];
+    if (last && last.time === bucket) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+      last.volume += bar.volume;
+    } else {
+      out.push({ time: bucket, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume });
+    }
+  }
+  return out;
 }

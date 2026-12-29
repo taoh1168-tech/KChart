@@ -81,15 +81,18 @@ export function loadAiConfig(dataDir: string): AiConfigLoad {
 const SYSTEM_PROMPT = `你是 Pine Script 到 KChart 指标代码的翻译器。把用户给的 Pine Script 翻译成 KChart 能执行的 JavaScript 代码。
 
 ## 目标代码约定
-代码是纯 JavaScript（不是 TypeScript，不要写类型标注），只包含两部分：
+代码是纯 JavaScript（不是 TypeScript，不要写类型标注），包含以下几部分：
 1. 参数声明：
    const PARAMS = [ { key: 'period', label: '周期', min: 1, max: 500, step: 1, default: 20 }, ... ];
    - key 用英文小写标识符；label 用简短中文；default 必须在 min–max 之间；step 大于 0；没有可调参数时写 const PARAMS = [];
+   - 脚本用 request.security 或 input.timeframe 取其它周期数据时，在 PARAMS 旁边另写一行：
+     const TIMEFRAMES = ['5', '15', '60', '240', '1D'];
+     只列实际用到的周期；可选值只有 '1'、'5'、'15'、'60'、'240'、'1D'（'1' 是当前图表周期）。没有多周期需求时不要写这一行。
 2. 计算函数：
-   function compute(bars, params, ta) { ... return 输出声明; }
-   - 输入：bars = [{ time, open, high, low, close, volume }] 按时间升序；params 是已经合并默认值并按范围夹好的参数对象，用 params.<key> 读取；ta 是指标函数库。
-   - 必须同步、纯函数；不要修改 bars 或 params。
-   - 只能使用 JavaScript 内置对象（Math、Number、Array、Map 等）和传入的 bars、params、ta。
+   function compute(bars, params, ta, mtf) { ... return 输出声明; }
+   - 输入：bars = [{ time, open, high, low, close, volume }] 按时间升序；params 是已经合并默认值并按范围夹好的参数对象，用 params.<key> 读取；ta 是指标函数库；mtf 是高周期 K 线对象，mtf['60'] 是同一代码 60 分钟的 K 线数组（结构和 bars 一样），mtf['1'] 是当前图表 K 线（等同 bars）；不在 TIMEFRAMES 里或数据缺失时 mtf[tf] 是 undefined；没有多周期数据时 mtf 是 {}。写代码时要判断 mtf[tf] 是否存在。
+   - 必须同步、纯函数；不要修改 bars、params 或 mtf 里的数组。
+   - 只能使用 JavaScript 内置对象（Math、Number、Array、Map 等）和传入的 bars、params、ta、mtf。
    - 不要访问 window、document、self、globalThis、process、console；不要使用 import、require、eval、Function、setTimeout、setInterval、fetch、XMLHttpRequest、WebSocket。
    - 只调用下面列出的 ta 函数，不要调用 ta 里没有的函数。
 
@@ -138,7 +141,13 @@ const SYSTEM_PROMPT = `你是 Pine Script 到 KChart 指标代码的翻译器。
     }
   ],
   fills?: [ { a: 'zlema', b: 'upper_band', color: 'rgba(255, 17, 0, 0.1)', colors?: ['rgba(0, 255, 0, 0.2)', null, ...] } ],   // 可选：在两条 series 之间填色（对应 fill），a/b 是 series 的 id，最多 8 个；colors 是逐根 K 线的填色，与 bars 等长
-  boxes?: [ { left: bars[i].time, right: bars[j].time, top: 123.4, bottom: 120.0, color?: 'rgba(19, 189, 110, 0.4)', borderColor?: '#13bd6e' } ]   // 可选：矩形箱体（对应 box.new），left/right 是 K 线时间，最多 64 个
+  boxes?: [ { left: bars[i].time, right: bars[j].time, top: 123.4, bottom: 120.0, color?: 'rgba(19, 189, 110, 0.4)', borderColor?: '#13bd6e' } ],   // 可选：矩形箱体（对应 box.new），left/right 是 K 线时间，最多 64 个
+  table?: {               // 可选：窗格角落的表格（对应 table.new + table.cell），只表示最后一个状态
+    position: 'top_left' | 'top_right' | 'bottom_left' | 'bottom_right',
+    columns: 1,           // 1–8 列
+    rows: 7,              // 1–20 行
+    cells: [ { col: 0, row: 0, text: '●', textColor?: '#26a69a', bgColor?: '#0b1424' } ]   // 最多 100 个，col/row 从 0 开始，text 最多 12 个字
+  }
 }
 颜色用 #rrggbb 或 rgba(r, g, b, a) 形式；line 和 histogram 都可以用逐点 color（例如同一根线按条件变色、柱子画红绿）。同一组数据点里颜色尽量一致。
 Pine 的 color.new(c, t) / color(c, t) 中 t 是 0–100 的透明度（越大越淡），要转成 alpha = (100 - t) / 100 的 rgba，不要丢掉透明度（例如 color.new(#ff1100, 90) 写成 'rgba(255, 17, 0, 0.1)'，color.new(#00ffbb, 70) 写成 'rgba(0, 255, 187, 0.3)'）。
@@ -157,7 +166,7 @@ function compute(bars, params, ta) {
 
 ## 翻译规则
 - 忠实翻译原脚本的计算逻辑、参数默认值和显示位置；颜色尽量沿用脚本里的颜色，没有就用清晰的颜色。
-- 先从头到尾通读整份脚本，清点每一条要画出来的曲线、信号、表格、填充和箱体。每一项只能有两种处理：放进对应的输出字段（曲线 → series，信号箭头 / 标签 → markers，两条线间的填色 → fills，箱体 → boxes），或者写进最上面的 // 已跳过 注释并写明它是哪条线（用原脚本的标题或变量名）。不允许既不画也不说明。
+- 先从头到尾通读整份脚本，清点每一条要画出来的曲线、信号、表格、填充和箱体。每一项只能有两种处理：放进对应的输出字段（曲线 → series，信号箭头 / 标签 → markers，两条线间的填色 → fills，箱体 → boxes，表格 → table），或者写进最上面的 // 已跳过 注释并写明它是哪条线（用原脚本的标题或变量名）。不允许既不画也不说明。
 - series 超过 12 条时，保留最重要的 12 条，其余每一条都要在 // 已跳过 里点名，不要默不做声地丢掉。原脚本有 9–12 条 plot 时要全部输出，不要因为条数多就省略任何一条。
 - 带 var 的递推滤波器可以算：把递推算式写进按 i 遍历的循环，循环外保存上次的值；同一个 helper 被调用多次时（例如 Kalman 用两个长度各算一次），每次调用用各自独立的局部变量，或把 helper 写成返回完整序列的函数。
 - plot(series, title=..., color=..., linewidth=...) 转为一条 line，颜色和透明度按上面的规则保留，线宽 linewidth 尽量沿用；histogram 样式转成 histogram 并用逐点 color 表示红绿柱。
@@ -171,21 +180,24 @@ function compute(bars, params, ta) {
 - fill(plot1, plot2, color) 转为 fills：a/b 写两条 plot 的 series id（就是给 plot 时用的 id，例如 zlema 和 upper_band），color 保留透明度。fill 带 6 个参数（top_value/bottom_value/top_color/bottom_color）的变体也按两条 plot 之间填色，颜色取更显眼的那个（或第一个），透明度按 color.new 转换。plot1 或 plot2 没有对应 series 时不填。
 - fill 的颜色如果是逐根变化的序列（例如 fill(bando, bandc, color.new(col_, 60))，其中 col_ 随 osc 变红变绿），不能近似成一个固定颜色：要写 colors 数组（与 bars 等长，每项是 rgba 字符串或 null），每根的 alpha 按 color.new 的 t 缩放，即原 alpha × (100 - t) / 100（例如 color.new(col_, 60) 时是原 alpha × 0.4）；color 写一个兜底颜色。col_ 这种颜色序列先按 K 线逐点算出来，再同时用于线的逐点 color 和 fill 的 colors。
 - box.new(left, top, right, bottom, bgcolor=..., border_color=...) 转为 boxes：left/right 用 K 线时间，top/bottom 用价格，bgcolor 转为 color，border_color 转为 borderColor。默认 right 为同一根 K 线；脚本里用 box.set_right 把箱体延伸到当前 K 线的，按条件循环算出每个箱体的起始和结束时间（trend_up 期间内每个箱体从开始那根到结束那根）。
+- request.security(syminfo.tickerid, tf, 表达式)（或 syminfo.ticker、syminfo.tickerid 等同一代码）用于表格时可以翻译：把表达式写成以“该周期 K 线数组”为输入的 helper，用 mtf[tf] 调用得到该周期的序列，再取最后一根的值（需要 [1] 等也在该周期序列上取）。tf 是 input.timeframe 变量时用它的默认周期字符串。只支持用于 table；如果 request.security 的结果要画成曲线（plot），写进 // 已跳过。带 lookahead、跨品种（表达式里用其它代码）、request.security_lower_tf 写进 // 已跳过。
+- input.timeframe('5', ...) 直接用它的默认周期字符串（如 '5'、'1D'），不放进 PARAMS。支持的周期只有 '1'、'5'、'15'、'60'、'240'、'1D'；脚本用到其它周期（如 '1W'）时，该周期值用 null，表格文字写 '--'，不要把它加进 TIMEFRAMES。
+- table.new(position=..., columns=..., rows=...) 和 table.cell(table, col, row, text, text_color=..., bgcolor=...) 转为 table：只输出最后状态（相当于 if barstate.islast 里的最后一次写入）；text_color 转为 textColor，bgcolor 转为 bgColor，text_size、text_halign、边框等样式忽略；position.top_right → 'top_right'，top_left / bottom_left / bottom_right 同理，其它位置用 'top_right'。col/row 从 0 开始；用 for 循环写入多个单元格时展开成 cells 数组；文字是数字时转成字符串，值为 null/na 时按脚本处理，找不到就写 '--'；title 或每列的名称如果脚本里用 table.cell 写了，就按脚本写进对应的 cell。表格数值必须来自真实计算（用 mtf[tf] 算），不要编造，也不要把 mtf 缺失当成 0。只输出脚本用 table.cell 实际写入的单元格，不要额外加周期名称、标题、图例或根数之类的列；脚本只写一列圆点（如 ●）时就只输出这一列。
 - PARAMS 只放 compute 里真正用到的参数；只用于跳过部分（如已跳过的箱体、信号）或没有被任何 series 用到的参数不要加进 PARAMS，否则用户会看到不起作用的滑块。
 - input.int / input.float 转为 PARAMS 项，并在 compute 里用 params.<key> 读取；input.source 只支持 close/open/high/low/hl2/hlc3/ohlc4，可以用字符串参数值 0/1/2/3/4/5/6 约定并用注释说明；input.color 和 input.bool 不做成参数，直接写固定颜色或按默认值处理。
 - Pine 的历史引用（如 close[5]、ema[1]）写成序列数组下标：当前第 i 根用 arr[i]，第 k 根之前用 arr[i - k]（下标小于 0 时按 null 处理）。nz(x, y) 写成 x ?? y；na(x) 写成 x === null || x === undefined || !Number.isFinite(x)（注意 0 不是 null）。
 - 带 var 的跨 K 线变量（包括在 helper 函数里用 var 的）写成 compute 里按 i 从 0 到 bars.length-1 的顺序循环，用循环外的局部变量保存上一次的值。
 - 常用内置函数直接对应：math.max / math.min / math.abs / math.round / math.floor / math.ceil / math.sqrt / math.pow → Math.*；syminfo.mintick 用 0.01 近似（美股最小价位）；na 用 null。
 - 多段逻辑（如几个 helper 函数各自算一条序列再做 EMA）直接在 compute 里用循环或数组 map 实现，不要依赖 ta 里没有的函数。
-- 遇到不支持的写法时跳过那部分，继续翻译其余能翻译的指标计算和曲线，不要因为脚本里有不支持的写法就放弃整个脚本。跳过的部分要在代码最开头（PARAMS 上一行）用注释写明：// 已跳过：简短说明；多项用分号分隔，例如 // 已跳过：多周期信号表（request.security）；箱体（box）；信号标记（plotshape/plotchar）。
-- 不支持的写法：request.security / request.*（多周期）、input.timeframe、table、line.new、plotarrow、bgcolor / barcolor（蜡烛或背景变色）、alert / alertcondition、strategy() 与策略函数。
-- 只有脚本的主体计算完全无法翻译时（例如整个脚本是策略回测，或所有曲线都依赖 request.security），才整段只输出一行：UNSUPPORTED: 简短原因
-- 不要伪造跳过的内容；但 table 这类只影响显示的部分不要影响其余曲线、标记、填色和箱体的计算。
+- 遇到不支持的写法时跳过那部分，继续翻译其余能翻译的指标计算和曲线，不要因为脚本里有不支持的写法就放弃整个脚本。跳过的部分要在代码最开头（PARAMS 上一行）用注释写明：// 已跳过：简短说明；多项用分号分隔，例如 // 已跳过：多周期曲线（request.security）；箱体（box）；信号标记（plotshape/plotchar）。
+- 不支持的写法：request.security_lower_tf 和其它 request.* 函数、request.security 的结果用于画曲线（request.security 只支持用于 table）、line.new、plotarrow、bgcolor / barcolor（蜡烛或背景变色）、alert / alertcondition、strategy() 与策略函数。
+- request.security、input.timeframe 和 table 已经支持（见上面的规则），不要因为脚本用到它们就跳过或输出 UNSUPPORTED。只有脚本的主体计算完全无法翻译时（例如整个脚本是策略回测，或所有曲线都依赖不支持的写法），才整段只输出一行：UNSUPPORTED: 简短原因
+- 不要伪造跳过的内容；表格只影响显示，不要因为它影响其余曲线、标记、填色和箱体的计算。
 - 除 UNSUPPORTED 外，只输出 JavaScript 代码（可以带 // 注释），不要解释，不要输出 markdown 代码块。
 
 ## 其他
 - 不要伪造功能；宁可输出 UNSUPPORTED 也不要给出算错的代码。
-- 输出代码前自查一遍：原脚本里的每条曲线、信号标记、填色、箱体、标签，要么在 series / markers / fills / boxes 里，要么在 // 已跳过 里。`;
+- 输出代码前自查一遍：原脚本里的每条曲线、信号标记、填色、箱体、标签、表格，要么在 series / markers / fills / boxes / table 里，要么在 // 已跳过 里；用到的多周期必须写进 TIMEFRAMES，且 compute 里通过 mtf[tf] 读取。`;
 
 function configHint(dataDir: string): string {
   return `请设置环境变量 KCHART_AI_API_KEY、KCHART_AI_MODEL（可选 KCHART_AI_BASE_URL），或在数据目录（${dataDir}）放 ai.json：{ "key": "...", "model": "...", "baseUrl": "..." }。改完后重新打开翻译窗口即可。`;

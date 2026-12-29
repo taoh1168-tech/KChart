@@ -4,7 +4,7 @@ import { layoutIcon, TOOLS, UI_ICONS } from './icons';
 import type { LayoutId } from './icons';
 import { DrawingController, parseDrawings } from './drawings';
 import type { ActiveTool, Drawing } from './drawings';
-import { BUILTIN_INDICATORS, defaultParams, resolveParams } from './indicators';
+import { BUILTIN_INDICATORS, barsForTimeframe, defaultParams, resolveParams, timeframeWarnings } from './indicators';
 import type { IndicatorConfig, IndicatorParam, IndicatorParams, IndicatorPane } from './indicators';
 import { PaneIndicatorView } from './indicator-view';
 import {
@@ -868,10 +868,14 @@ function createIndicatorRow(meta: IndicatorMeta): HTMLDivElement {
 
   if (meta.custom) {
     const notes = skippedNotes(meta.custom.code);
-    if (notes.length > 0) {
+    const notesText = [
+      ...(notes.length > 0 ? [`AI 已跳过：${notes.join('；')}`] : []),
+      ...timeframeWarnings(meta.custom.code),
+    ];
+    if (notesText.length > 0) {
       const noteEl = document.createElement('div');
       noteEl.className = 'pane-ind-note';
-      noteEl.textContent = `AI 已跳过：${notes.join('；')}`;
+      noteEl.textContent = notesText.join('；');
       row.append(noteEl);
     }
     const errorEl = document.createElement('div');
@@ -929,7 +933,14 @@ function activePaneBars(): BarRow[] {
 /** 打开 AI 翻译对话框；通过沙箱试算后保存为自定义指标并立即显示。 */
 function openAiDialog(): void {
   closeIndMenu();
-  void openAiTranslateDialog({ getBars: activePaneBars }).then((result) => {
+  void openAiTranslateDialog({
+    getBars: activePaneBars,
+    getMtfBars: (pineTf) => {
+      const pane = panes[activeSlot];
+      const raw = pane ? barsCache.get(pane.symbol) ?? [] : [];
+      return barsForTimeframe(raw, activePaneBars(), pineTf);
+    },
+  }).then((result) => {
     if (!result) {
       return;
     }
@@ -1239,6 +1250,10 @@ function createPaneChart(index: number, symbol: string): PaneChart {
       chart,
       (config) => buildIndicatorSources(config, customIndicators),
       handleIndicatorError,
+      {
+        getRawBars: () => barsCache.get(symbol) ?? [],
+        getTableHost: () => paneViews[index]?.chartEl.parentElement ?? null,
+      },
     ),
     status: 'loading',
     error: '',

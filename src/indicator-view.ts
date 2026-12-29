@@ -14,8 +14,16 @@ import type {
   UTCTimestamp,
   WhitespaceData,
 } from 'lightweight-charts';
-import { computeIndicator, resolveParams } from './indicators';
-import type { IndicatorBox, IndicatorConfig, IndicatorMarker, IndicatorOutput, IndicatorSeriesDecl } from './indicators';
+import { barsForTimeframe, computeIndicator, parseTimeframes, resolveParams } from './indicators';
+import type {
+  IndicatorBar,
+  IndicatorBox,
+  IndicatorConfig,
+  IndicatorMarker,
+  IndicatorOutput,
+  IndicatorSeriesDecl,
+  IndicatorTable,
+} from './indicators';
 import { runCustomIndicator } from './indicator-sandbox';
 import type { IndicatorSource } from './custom-indicators';
 
@@ -35,6 +43,15 @@ interface CustomState {
   requestKey: string;
   inFlight: boolean;
   failed: boolean;
+  /** 代码里 TIMEFRAMES 声明的周期（request.security 用）。 */
+  timeframes: string[];
+}
+
+interface PaneIndicatorHooks {
+  /** 取当前代码的 1 分钟原始 K 线，用来合成高周期数据。 */
+  getRawBars?: () => BarRow[];
+  /** 表格浮层挂在哪个元素上（窗格主体）。 */
+  getTableHost?: () => HTMLElement | null;
 }
 
 interface Slot {
@@ -45,6 +62,8 @@ interface Slot {
   custom?: CustomState;
   /** 填色、箱体、信号标记的绘制层，挂在第一条线上。 */
   overlay?: { primitive: OverlayPrimitive; series: AnySeries };
+  /** 多周期表格的浮层元素。 */
+  tableEl?: HTMLElement;
 }
 
 type DrawTarget = Parameters<IPrimitivePaneRenderer['draw']>[0];
@@ -423,15 +442,18 @@ export class PaneIndicatorView {
   private lastBars: BarRow[] = [];
   private config: IndicatorConfig = {};
   private customTimer = 0;
+  private readonly hooks: PaneIndicatorHooks;
 
   constructor(
     chart: IChartApi,
     getSources: (config: IndicatorConfig) => IndicatorSource[],
     onError?: (id: string, message: string) => void,
+    hooks?: PaneIndicatorHooks,
   ) {
     this.chart = chart;
     this.getSources = getSources;
     this.onError = onError ?? (() => undefined);
+    this.hooks = hooks ?? {};
   }
 
   /** config 是启用的指标及参数（key 是指标 id），bars 是该视图当前的 K 线。 */
@@ -456,6 +478,9 @@ export class PaneIndicatorView {
   dispose(): void {
     this.generation += 1;
     this.clearTimer();
+    for (const slot of this.slots) {
+      slot.tableEl?.remove();
+    }
     this.slots = [];
   }
 
@@ -490,6 +515,7 @@ export class PaneIndicatorView {
           requestKey: '',
           inFlight: false,
           failed: false,
+          timeframes: parseTimeframes(src.custom.code),
         };
       }
       this.slots.push(slot);
@@ -593,6 +619,7 @@ export class PaneIndicatorView {
         (existing[i].series as ISeriesApi<'Line'>).setData(plotData(output.series[i]));
       }
       this.applyOverlay(slot, output);
+      this.applyTable(slot, output.table);
       this.applySubScale(slot, output.series.some((decl) => decl.range !== undefined));
       return;
     }
@@ -628,7 +655,45 @@ export class PaneIndicatorView {
     }
     slot.series = created;
     this.applyOverlay(slot, output);
+    this.applyTable(slot, output.table);
     this.applySubScale(slot, output.series.some((decl) => decl.range !== undefined));
+  }
+
+  /** 画出多周期表格；没有表格时移除旧的浮层。 */
+  private applyTable(slot: Slot, table: IndicatorTable | undefined): void {
+    if (!table || table.cells.length === 0) {
+      slot.tableEl?.remove();
+      slot.tableEl = undefined;
+      return;
+    }
+    const host = this.hooks.getTableHost?.();
+    if (!host) {
+      return;
+    }
+    let el = slot.tableEl;
+    if (!el || el.parentElement !== host) {
+      el?.remove();
+      el = document.createElement('div');
+      host.append(el);
+      slot.tableEl = el;
+    }
+    el.className = `pane-ind-table pos-${table.position}`;
+    el.style.gridTemplateColumns = `repeat(${table.columns}, auto)`;
+    el.replaceChildren();
+    for (const cell of table.cells) {
+      const span = document.createElement('span');
+      span.className = 'pane-ind-cell';
+      span.textContent = cell.text;
+      if (cell.textColor) {
+        span.style.color = cell.textColor;
+      }
+      if (cell.bgColor) {
+        span.style.background = cell.bgColor;
+      }
+      span.style.gridColumn = String(cell.col + 1);
+      span.style.gridRow = String(cell.row + 1);
+      el.append(span);
+    }
   }
 
   /** 把填色、箱体、信号标记重新挂到第一条线上；没有这些内容时只拆掉旧的绘制层。 */
@@ -727,7 +792,18 @@ export class PaneIndicatorView {
       const id = slot.source.id;
       state.inFlight = true;
       state.requestKey = key;
-      void runCustomIndicator(state.code, slot.params, bars).then((result) => {
+      let mtf: Record<string, IndicatorBar[]> | undefined;
+      if (state.timeframes.length > 0) {
+        mtf = {};
+        const raw = this.hooks.getRawBars?.() ?? [];
+        for (const tf of state.timeframes) {
+          const list = barsForTimeframe(raw, bars, tf);
+          if (list && list.length > 0) {
+            mtf[tf] = list;
+          }
+        }
+      }
+      void runCustomIndicator(state.code, slot.params, bars, mtf).then((result) => {
         if (generation !== this.generation) {
           return;
         }
@@ -752,6 +828,8 @@ export class PaneIndicatorView {
   private removeAll(): void {
     this.clearTimer();
     for (const slot of this.slots) {
+      slot.tableEl?.remove();
+      slot.tableEl = undefined;
       this.detachOverlay(slot);
       for (const item of slot.series) {
         try {

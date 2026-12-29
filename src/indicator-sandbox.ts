@@ -3,7 +3,7 @@
  * 每次计算起一个独立 Worker，带超时；结果回到主线程后再校验输出格式。
  */
 import { FORBIDDEN_IN_CODE, validateIndicatorOutput } from './indicators';
-import type { IndicatorOutput, IndicatorParam, IndicatorParams } from './indicators';
+import type { IndicatorBar, IndicatorOutput, IndicatorParam, IndicatorParams } from './indicators';
 
 /** 单次计算的最长等待时间。 */
 export const SANDBOX_TIMEOUT_MS = 2500;
@@ -19,10 +19,13 @@ interface WorkerReply {
   error?: string;
 }
 
+type PlainBar = Pick<IndicatorBar, 'time' | 'open' | 'high' | 'low' | 'close' | 'volume'>;
+
 export function runCustomIndicator(
   code: string,
   params: IndicatorParams,
   bars: ReadonlyArray<BarRow>,
+  mtf?: Record<string, ReadonlyArray<IndicatorBar>>,
 ): Promise<SandboxRun> {
   return new Promise((resolve) => {
     if (typeof code !== 'string' || !code.trim()) {
@@ -89,14 +92,21 @@ export function runCustomIndicator(
       finish({ ok: false, error: '计算线程返回的数据无法读取' });
     };
     // 只传纯数据（去掉 source 等多余字段）。
-    const payload = bars.map((bar) => ({
-      time: bar.time,
-      open: bar.open,
-      high: bar.high,
-      low: bar.low,
-      close: bar.close,
-      volume: bar.volume,
-    }));
-    worker.postMessage({ code, bars: payload, params });
+    const plain = (list: ReadonlyArray<IndicatorBar>): PlainBar[] =>
+      list.map((bar) => ({
+        time: bar.time,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+      }));
+    const mtfPayload: Record<string, PlainBar[]> = {};
+    for (const [tf, list] of Object.entries(mtf ?? {})) {
+      if (Array.isArray(list) && list.length > 0) {
+        mtfPayload[tf] = plain(list);
+      }
+    }
+    worker.postMessage({ code, bars: plain(bars), params, mtf: mtfPayload });
   });
 }

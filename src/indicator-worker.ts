@@ -9,6 +9,8 @@ interface WorkerRequest {
   code: string;
   bars: IndicatorBar[];
   params: IndicatorParams;
+  /** 高周期 K 线：周期字符串 → K 线数组（request.security 用）。 */
+  mtf?: Record<string, IndicatorBar[]>;
 }
 
 type WorkerReply =
@@ -70,12 +72,14 @@ scope.onmessage = (event: MessageEvent): void => {
     }
     const paramDefs = sanitizeParamDefs(loaded.PARAMS);
     const params = resolveParams({ params: paramDefs }, data.params);
+    const mtf = data.mtf && typeof data.mtf === 'object' && !Array.isArray(data.mtf) ? data.mtf : {};
     const compute = loaded.compute as (
       bars: IndicatorBar[],
       p: IndicatorParams,
       lib: typeof ta,
+      mtf: Record<string, IndicatorBar[]>,
     ) => unknown;
-    const output = compute(data.bars, params, ta);
+    const output = compute(data.bars, params, ta, mtf);
     scope.postMessage({ ok: true, output, params: paramDefs });
   } catch (error) {
     scope.postMessage({ ok: false, error: errorText(error) });

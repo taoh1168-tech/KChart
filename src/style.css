@@ -631,6 +631,48 @@ input {
   background: #0b1424;
 }
 
+/* 多周期表格（table.new / table.cell） */
+.pane-ind-table {
+  position: absolute;
+  z-index: 5;
+  display: grid;
+  gap: 2px 0;
+  padding: 5px 7px;
+  background: rgba(11, 20, 36, 0.78);
+  border: 1px solid rgba(139, 155, 184, 0.28);
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 11px;
+  line-height: 15px;
+  pointer-events: none;
+}
+
+.pane-ind-table.pos-top_left {
+  top: 8px;
+  left: 8px;
+}
+
+.pane-ind-table.pos-top_right {
+  top: 8px;
+  right: 72px;
+}
+
+.pane-ind-table.pos-bottom_left {
+  bottom: 30px;
+  left: 8px;
+}
+
+.pane-ind-table.pos-bottom_right {
+  right: 72px;
+  bottom: 30px;
+}
+
+.pane-ind-cell {
+  padding: 0 4px;
+  text-align: center;
+  white-space: nowrap;
+}
+
 /* 绘图工具层 */
 .draw-layer {
   position: absolute;

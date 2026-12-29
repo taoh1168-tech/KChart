@@ -2,7 +2,8 @@
  * “AI 翻译 Pine 脚本”对话框：粘贴 Pine 源码，请求主进程调用 AI，
  * 再用沙箱试算生成的代码；通过校验后把结果交回调用方保存。
  */
-import type { IndicatorOutput, IndicatorParam } from './indicators';
+import type { IndicatorBar, IndicatorOutput, IndicatorParam } from './indicators';
+import { parseTimeframes, timeframeWarnings } from './indicators';
 import { skippedNotes } from './custom-indicators';
 import { runCustomIndicator } from './indicator-sandbox';
 
@@ -17,6 +18,8 @@ export interface AiDialogResult {
 export interface AiDialogOptions {
   /** 当前活动视图的 K 线，用来试算生成的代码。 */
   getBars(): BarRow[];
+  /** 取同一代码的其它周期 K 线（参数是 Pine 周期字符串，如 '60'、'1D'），给 request.security 试算用。 */
+  getMtfBars?(pineTf: string): IndicatorBar[] | null;
 }
 
 const CLOSE_ICON =
@@ -176,7 +179,16 @@ export function openAiTranslateDialog(opts: AiDialogOptions): Promise<AiDialogRe
           return;
         }
         setBusy(true, '正在沙箱里试算生成的代码…');
-        const testRun = await runCustomIndicator(result.code, {}, bars);
+        const mtf: Record<string, IndicatorBar[]> = {};
+        if (opts.getMtfBars) {
+          for (const tf of parseTimeframes(result.code)) {
+            const list = opts.getMtfBars(tf);
+            if (list && list.length > 0) {
+              mtf[tf] = list;
+            }
+          }
+        }
+        const testRun = await runCustomIndicator(result.code, {}, bars, mtf);
         if (finished) {
           return;
         }
@@ -279,7 +291,8 @@ export function openIndicatorSourceDialog(item: IndicatorSourceInfo): void {
     meta.unshift(`模型：${item.model}`);
   }
   const skipped = skippedNotes(item.code);
-  desc.textContent = `${meta.join(' · ')}。内容只读，保存在本机。${skipped.length > 0 ? `已跳过：${skipped.join('；')}。` : ''}`;
+  const tfWarnings = timeframeWarnings(item.code);
+  desc.textContent = `${meta.join(' · ')}。内容只读，保存在本机。${skipped.length > 0 ? `已跳过：${skipped.join('；')}。` : ''}${tfWarnings.length > 0 ? `${tfWarnings.join('；')}。` : ''}`;
 
   const codeBlock = (label: string, text: string, empty: string): HTMLElement => {
     const section = document.createElement('section');

@@ -12,11 +12,57 @@
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "start": "electron .",
     "dev:web": "vite",
-    "dev:app": "electron ."
+    "dev:app": "electron .",
+    "pack": "npm run build && electron-builder --win",
+    "pack:nsis": "npm run build && electron-builder --win nsis",
+    "pack:portable": "npm run build && electron-builder --win portable"
+  },
+  "build": {
+    "appId": "com.kchart.desktop",
+    "productName": "KChart",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "KChart",
+      "artifactName": "KChart-${version}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "KChart-${version}-portable.${ext}"
+    }
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   },

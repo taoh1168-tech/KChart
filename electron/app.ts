@@ -4,6 +4,7 @@ import { MarketStore, normalizeSymbol } from './market-store.js';
 import type { BarRow, StoreState } from './market-store.js';
 import { UsMarketData } from './us-market.js';
 import type { ProviderStatus } from './us-market.js';
+import { AiTranslator } from './ai.js';
 
 export interface AppState extends StoreState {
   provider: ProviderStatus;
@@ -14,6 +15,7 @@ type BarsResult = { ok: true; bars: BarRow[] } | { ok: false; error: string };
 
 let store: MarketStore | null = null;
 let usMarket: UsMarketData | null = null;
+let ai: AiTranslator | null = null;
 let handlersRegistered = false;
 
 function errorText(error: unknown): string {
@@ -96,6 +98,16 @@ function registerIpc(): void {
       return getStore().state();
     }),
   );
+  ipcMain.handle('kchart:ai-status', () => ai?.status() ?? { configured: false, text: '还没有配置 AI 接口' });
+  ipcMain.handle('kchart:ai-translate', (_event, pine: unknown) => {
+    if (!ai) {
+      return { ok: false, error: 'AI 翻译还没有初始化。' };
+    }
+    if (typeof pine !== 'string') {
+      return { ok: false, error: 'Pine 代码格式不对。' };
+    }
+    return ai.translate(pine);
+  });
   ipcMain.handle('kchart:get-bars', (_event, symbol: unknown, timeframe: unknown): BarsResult => {
     try {
       const normalized = normalizeSymbol(symbol);
@@ -118,6 +130,7 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
     created.init();
     store = created;
     usMarket = new UsMarketData(created, dataDir, broadcast);
+    ai = new AiTranslator(dataDir);
     if (created.state().activeMarket === 'us') {
       usMarket.start();
     }

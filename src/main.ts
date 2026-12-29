@@ -4,6 +4,18 @@ import { layoutIcon, TOOLS, UI_ICONS } from './icons';
 import type { LayoutId } from './icons';
 import { DrawingController, parseDrawings } from './drawings';
 import type { ActiveTool, Drawing } from './drawings';
+import { BUILTIN_INDICATORS, defaultParams, resolveParams } from './indicators';
+import type { IndicatorConfig, IndicatorParam, IndicatorParams, IndicatorPane } from './indicators';
+import { PaneIndicatorView } from './indicator-view';
+import {
+  buildIndicatorSources,
+  indicatorNameFromPine,
+  loadCustomIndicators,
+  newCustomId,
+  saveCustomIndicators,
+} from './custom-indicators';
+import type { CustomIndicator } from './custom-indicators';
+import { openAiTranslateDialog, openIndicatorSourceDialog } from './ai-dialog';
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -94,6 +106,7 @@ interface UiPrefs {
   panes: Array<PaneSymbol | null>;
   panesMarket: string | null;
   drawings: Record<string, Drawing[]>;
+  indicators: IndicatorConfig;
   crosshair: boolean;
   magnet: boolean;
 }
@@ -107,6 +120,8 @@ interface PaneView {
   badgeEl: HTMLSpanElement;
   tfEl: HTMLButtonElement;
   tfMenu: HTMLDivElement;
+  indEl: HTMLButtonElement;
+  indMenu: HTMLDivElement;
   clearBtn: HTMLButtonElement;
   chartEl: HTMLDivElement;
   coverEl: HTMLDivElement;
@@ -121,6 +136,7 @@ interface PaneChart {
   chart: IChartApi;
   candles: ISeriesApi<'Candlestick'>;
   volume: ISeriesApi<'Histogram'>;
+  indicators: PaneIndicatorView;
   status: 'loading' | 'ready' | 'empty' | 'error';
   error: string;
   renderedTf: string;
@@ -136,6 +152,7 @@ const DEFAULT_PREFS: UiPrefs = {
   panes: [null, null, null],
   panesMarket: null,
   drawings: {},
+  indicators: {},
   crosshair: true,
   magnet: false,
 };
@@ -165,12 +182,49 @@ function parseSavedPanes(value: unknown): Array<PaneSymbol | null> {
   return out;
 }
 
+function snapParam(value: number, step: number): number {
+  if (!(step > 0)) {
+    return value;
+  }
+  return Number((Math.round(value / step) * step).toFixed(6));
+}
+
+/** 读取保存的指标配置（内置和自定义指标都接受）。旧版本存的是 id 数组，升级后按默认参数开启。 */
+function parseIndicatorConfig(value: unknown, customs: CustomIndicator[]): IndicatorConfig {
+  const defs: Array<{ id: string; params: IndicatorParam[] }> = [
+    ...BUILTIN_INDICATORS.map((def) => ({ id: def.id, params: def.params })),
+    ...customs.map((item) => ({ id: item.id, params: item.params })),
+  ];
+  const out: IndicatorConfig = {};
+  if (Array.isArray(value)) {
+    const wanted = new Set(value.filter((item): item is string => typeof item === 'string'));
+    for (const def of defs) {
+      if (wanted.has(def.id)) {
+        out[def.id] = {};
+      }
+    }
+    return out;
+  }
+  if (!value || typeof value !== 'object') {
+    return out;
+  }
+  const raw = value as Record<string, unknown>;
+  for (const def of defs) {
+    const entry = raw[def.id];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      out[def.id] = resolveParams({ params: def.params }, entry as IndicatorParams);
+    }
+  }
+  return out;
+}
+
 function defaultPrefs(): UiPrefs {
   return {
     ...DEFAULT_PREFS,
     timeframes: { ...DEFAULT_PREFS.timeframes },
     panes: [null, null, null],
     drawings: {},
+    indicators: {},
   };
 }
 
@@ -193,9 +247,10 @@ function loadPrefs(): UiPrefs {
     const panes = parseSavedPanes(parsed.panes);
     const panesMarket = typeof parsed.panesMarket === 'string' ? parsed.panesMarket : null;
     const drawings = parseDrawings(parsed.drawings);
+    const indicators = parseIndicatorConfig(parsed.indicators, customIndicators);
     const crosshair = typeof parsed.crosshair === 'boolean' ? parsed.crosshair : DEFAULT_PREFS.crosshair;
     const magnet = typeof parsed.magnet === 'boolean' ? parsed.magnet : DEFAULT_PREFS.magnet;
-    return { layout, timeframes, sidebarOpen, panes, panesMarket, drawings, crosshair, magnet };
+    return { layout, timeframes, sidebarOpen, panes, panesMarket, drawings, indicators, crosshair, magnet };
   } catch {
     return defaultPrefs();
   }
@@ -203,15 +258,19 @@ function loadPrefs(): UiPrefs {
 
 let state: StoreState | null = null;
 let busy = false;
+let customIndicators: CustomIndicator[] = loadCustomIndicators();
 let prefs: UiPrefs = loadPrefs();
 let panes: Array<PaneSymbol | null> = prefs.panes.map((pane) => (pane ? { ...pane } : null));
 let activeSlot = 0;
 let popoverOpen = false;
 let tfMenuOpen = -1;
+let indMenuOpen = -1;
 let activeTool: ActiveTool = 'cursor';
 let crosshairOn = prefs.crosshair;
 let magnetOn = prefs.magnet;
 let drawingCtl: DrawingController | null = null;
+/** 自定义指标运行时的错误信息（按指标 id 记）。 */
+const indicatorErrors = new Map<string, string>();
 
 const paneViews: PaneView[] = [];
 const paneCharts: Array<PaneChart | null> = [null, null, null];
@@ -462,6 +521,36 @@ function buildPanes(): void {
     const badgeEl = document.createElement('span');
     badgeEl.className = 'source-badge';
     badgeEl.hidden = true;
+
+    const indWrap = document.createElement('div');
+    indWrap.className = 'pane-ind-wrap';
+    const indEl = document.createElement('button');
+    indEl.type = 'button';
+    indEl.className = 'pane-ind';
+    indEl.textContent = '指标';
+    indEl.title = '技术指标（显示或隐藏）';
+    indEl.setAttribute('aria-haspopup', 'true');
+    indEl.setAttribute('aria-expanded', 'false');
+    const indMenu = document.createElement('div');
+    indMenu.className = 'pane-ind-menu';
+    indMenu.hidden = true;
+    indMenu.setAttribute('role', 'group');
+    indMenu.setAttribute('aria-label', `视图 ${i + 1} 指标`);
+    for (const def of BUILTIN_INDICATORS) {
+      indMenu.append(createIndicatorRow({ id: def.id, name: def.name, pane: def.pane, params: def.params }));
+    }
+    const extraBox = document.createElement('div');
+    extraBox.className = 'pane-ind-extra';
+    indMenu.append(extraBox);
+    indEl.addEventListener('click', (event) => {
+      event.stopPropagation();
+      toggleIndMenu(i);
+    });
+    indMenu.addEventListener('click', (event) => {
+      event.stopPropagation();
+    });
+    indWrap.append(indEl, indMenu);
+
     const tfWrap = document.createElement('div');
     tfWrap.className = 'pane-tf-wrap';
     const tfEl = document.createElement('button');
@@ -509,7 +598,7 @@ function buildPanes(): void {
       persistPanes();
       render();
     });
-    tools.append(badgeEl, tfWrap, clearBtn);
+    tools.append(badgeEl, indWrap, tfWrap, clearBtn);
     head.append(symbolWrap, tools);
 
     const body = document.createElement('div');
@@ -546,6 +635,8 @@ function buildPanes(): void {
       badgeEl,
       tfEl,
       tfMenu,
+      indEl,
+      indMenu,
       clearBtn,
       chartEl,
       coverEl,
@@ -585,12 +676,397 @@ function closeTfMenu(): void {
   }
 }
 
+function closeIndMenu(): void {
+  if (indMenuOpen < 0) {
+    return;
+  }
+  indMenuOpen = -1;
+  for (const view of paneViews) {
+    view.indMenu.hidden = true;
+    view.indEl.setAttribute('aria-expanded', 'false');
+  }
+}
+
+function toggleIndMenu(index: number): void {
+  const open = indMenuOpen !== index;
+  closeIndMenu();
+  if (!open) {
+    return;
+  }
+  closeTfMenu();
+  const view = paneViews[index];
+  if (!view) {
+    return;
+  }
+  indMenuOpen = index;
+  view.indMenu.hidden = false;
+  view.indEl.setAttribute('aria-expanded', 'true');
+}
+
+/** 把各视图里的指标图层同步到当前的启用列表和参数。 */
+function syncPaneIndicators(): void {
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    const chartState = paneCharts[i];
+    if (!chartState) {
+      continue;
+    }
+    chartState.indicators.sync(prefs.indicators, chartState.status === 'ready' ? paneBars[i] : []);
+  }
+}
+
+/** 同步其他视图菜单里同一个参数框的值（不打扰正在输入的那个）。 */
+function setParamInputs(id: string, key: string, value: number): void {
+  for (const view of paneViews) {
+    const input = view.indMenu.querySelector<HTMLInputElement>(
+      `input[data-indicator="${id}"][data-param="${key}"]`,
+    );
+    if (input && document.activeElement !== input) {
+      input.value = String(value);
+    }
+  }
+}
+
+interface IndicatorMeta {
+  id: string;
+  name: string;
+  pane: IndicatorPane;
+  params: IndicatorParam[];
+  custom?: CustomIndicator;
+}
+
+/** 按 id 找内置或自定义指标的静态信息。 */
+function indicatorMeta(id: string): IndicatorMeta | null {
+  const def = BUILTIN_INDICATORS.find((entry) => entry.id === id);
+  if (def) {
+    return { id: def.id, name: def.name, pane: def.pane, params: def.params };
+  }
+  const custom = customIndicators.find((entry) => entry.id === id);
+  if (custom) {
+    return { id: custom.id, name: custom.name, pane: custom.pane, params: custom.params, custom };
+  }
+  return null;
+}
+
+/** 菜单里的一行指标：开关按钮、参数输入框；自定义指标还有删除按钮和错误提示。 */
+function createIndicatorRow(meta: IndicatorMeta): HTMLDivElement {
+  const row = document.createElement('div');
+  row.className = 'pane-ind-row';
+  row.dataset.indicator = meta.id;
+
+  const head = document.createElement('div');
+  head.className = 'pane-ind-row-head';
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'pane-ind-option pane-ind-toggle';
+  toggle.setAttribute('aria-pressed', 'false');
+  const optionName = document.createElement('span');
+  optionName.className = 'pane-ind-name';
+  optionName.textContent = meta.name;
+  const optionTag = document.createElement('span');
+  optionTag.className = 'pane-ind-tag';
+  optionTag.textContent = meta.custom
+    ? meta.pane === 'main'
+      ? 'AI · 主图'
+      : 'AI · 副图'
+    : meta.pane === 'main'
+      ? '主图'
+      : '副图';
+  toggle.append(optionName, optionTag);
+  toggle.title = meta.custom ? `点击显示或隐藏：${meta.name}（AI 生成）` : `点击显示或隐藏：${meta.name}`;
+  toggle.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleIndicator(meta.id);
+  });
+  head.append(toggle);
+
+  const custom = meta.custom;
+  if (custom) {
+    const viewSrc = document.createElement('button');
+    viewSrc.type = 'button';
+    viewSrc.className = 'pane-ind-view';
+    viewSrc.textContent = '源码';
+    viewSrc.title = `查看原始 Pine 源码和生成的代码：${custom.name}`;
+    viewSrc.setAttribute('aria-label', `查看指标源码 ${custom.name}`);
+    viewSrc.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeIndMenu();
+      openIndicatorSourceDialog(custom);
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'pane-ind-del';
+    del.textContent = '×';
+    del.title = `删除指标：${custom.name}`;
+    del.setAttribute('aria-label', `删除指标 ${custom.name}`);
+    del.addEventListener('click', (event) => {
+      event.stopPropagation();
+      deleteCustomIndicator(custom.id);
+    });
+    head.append(viewSrc, del);
+  }
+  row.append(head);
+
+  const paramsBox = document.createElement('div');
+  paramsBox.className = 'pane-ind-params';
+  paramsBox.hidden = true;
+  for (const param of meta.params) {
+    const field = document.createElement('label');
+    field.className = 'pane-ind-field';
+    const fieldLabel = document.createElement('span');
+    fieldLabel.className = 'pane-ind-field-label';
+    fieldLabel.textContent = param.label;
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.className = 'pane-ind-param-input';
+    input.dataset.indicator = meta.id;
+    input.dataset.param = param.key;
+    input.min = String(param.min);
+    input.max = String(param.max);
+    input.step = String(param.step);
+    input.value = String(param.default);
+    input.inputMode = param.step >= 1 ? 'numeric' : 'decimal';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.title = `${param.label}（${param.min}–${param.max}）`;
+    input.setAttribute('aria-label', `${meta.name} ${param.label}`);
+    input.addEventListener('click', (event) => event.stopPropagation());
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        input.blur();
+      }
+    });
+    input.addEventListener('input', () => {
+      const raw = Number(input.value);
+      if (input.value.trim() === '' || !Number.isFinite(raw)) {
+        return;
+      }
+      const value = snapParam(raw, param.step);
+      // 超出范围或不是 step 的整数倍时先不改，等失焦或回车再修正，避免中途被改写。
+      if (value !== raw || value < param.min || value > param.max) {
+        return;
+      }
+      applyIndicatorParam(meta.id, param.key, value);
+    });
+    input.addEventListener('change', () => {
+      const raw = Number(input.value);
+      const fallback = resolveParams({ params: meta.params }, prefs.indicators[meta.id])[param.key] ?? param.default;
+      const value =
+        input.value.trim() === '' || !Number.isFinite(raw)
+          ? fallback
+          : Math.min(param.max, Math.max(param.min, snapParam(raw, param.step)));
+      input.value = String(value);
+      setParamInputs(meta.id, param.key, value);
+      applyIndicatorParam(meta.id, param.key, value);
+    });
+    field.append(fieldLabel, input);
+    paramsBox.append(field);
+  }
+  row.append(paramsBox);
+
+  if (meta.custom) {
+    const errorEl = document.createElement('div');
+    errorEl.className = 'pane-ind-error';
+    errorEl.hidden = true;
+    row.append(errorEl);
+  }
+  return row;
+}
+
+/** 重新生成各视图菜单里的自定义指标行和“AI 翻译”按钮。 */
+function renderCustomIndicatorRows(): void {
+  for (const view of paneViews) {
+    const box = view.indMenu.querySelector<HTMLElement>('.pane-ind-extra');
+    if (!box) {
+      continue;
+    }
+    box.replaceChildren();
+    if (customIndicators.length > 0) {
+      const sep = document.createElement('div');
+      sep.className = 'pane-ind-sep';
+      box.append(sep);
+      for (const item of customIndicators) {
+        box.append(
+          createIndicatorRow({ id: item.id, name: item.name, pane: item.pane, params: item.params, custom: item }),
+        );
+      }
+    }
+    const sep = document.createElement('div');
+    sep.className = 'pane-ind-sep';
+    box.append(sep);
+    const aiBtn = document.createElement('button');
+    aiBtn.type = 'button';
+    aiBtn.className = 'pane-ind-ai';
+    aiBtn.textContent = 'AI 翻译 Pine 脚本…';
+    aiBtn.title = '粘贴 Pine Script，由 AI 转成指标代码；原始源码和生成代码保存在本机';
+    aiBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openAiDialog();
+    });
+    box.append(aiBtn);
+  }
+  syncIndicatorUi();
+}
+
+/** 当前活动视图的 K 线，用来试算 AI 生成的指标。 */
+function activePaneBars(): BarRow[] {
+  const chartState = paneCharts[activeSlot];
+  if (!chartState || chartState.status !== 'ready') {
+    return [];
+  }
+  return paneBars[activeSlot];
+}
+
+/** 打开 AI 翻译对话框；通过沙箱试算后保存为自定义指标并立即显示。 */
+function openAiDialog(): void {
+  closeIndMenu();
+  void openAiTranslateDialog({ getBars: activePaneBars }).then((result) => {
+    if (!result) {
+      return;
+    }
+    const record: CustomIndicator = {
+      id: newCustomId(customIndicators),
+      name: indicatorNameFromPine(result.pine, `AI 指标 ${customIndicators.length + 1}`),
+      pane: result.output.pane,
+      params: result.params,
+      pine: result.pine,
+      code: result.code,
+      createdAt: new Date().toISOString(),
+      model: result.model,
+    };
+    customIndicators = [...customIndicators, record];
+    saveCustomIndicators(customIndicators);
+    prefs.indicators[record.id] = defaultParams({ params: record.params });
+    savePrefs();
+    renderCustomIndicatorRows();
+    syncPaneIndicators();
+  });
+}
+
+/** 删除一个自定义指标（原始 Pine 源码和生成代码一起删）。 */
+function deleteCustomIndicator(id: string): void {
+  if (!customIndicators.some((item) => item.id === id)) {
+    return;
+  }
+  customIndicators = customIndicators.filter((item) => item.id !== id);
+  saveCustomIndicators(customIndicators);
+  delete prefs.indicators[id];
+  indicatorErrors.delete(id);
+  savePrefs();
+  renderCustomIndicatorRows();
+  syncPaneIndicators();
+}
+
+/** 指标图层汇报自定义指标的错误（空字符串表示恢复正常）。 */
+function handleIndicatorError(id: string, message: string): void {
+  if (message) {
+    if (indicatorErrors.get(id) === message) {
+      return;
+    }
+    indicatorErrors.set(id, message);
+  } else {
+    if (!indicatorErrors.has(id)) {
+      return;
+    }
+    indicatorErrors.delete(id);
+  }
+  syncIndicatorUi();
+}
+
+/** 从菜单输入框读取某个指标的参数，输入无效时用默认值。 */
+function readParamInputs(id: string): IndicatorParams {
+  const meta = indicatorMeta(id);
+  const out: IndicatorParams = {};
+  if (!meta) {
+    return out;
+  }
+  const view = paneViews[0];
+  for (const param of meta.params) {
+    const input = view?.indMenu.querySelector<HTMLInputElement>(
+      `input[data-indicator="${id}"][data-param="${param.key}"]`,
+    );
+    const raw = input ? Number(input.value) : NaN;
+    out[param.key] =
+      input && input.value.trim() !== '' && Number.isFinite(raw)
+        ? Math.min(param.max, Math.max(param.min, snapParam(raw, param.step)))
+        : param.default;
+  }
+  return out;
+}
+
+/** 改一个参数：写入偏好并让所有视图立即按新参数重算。 */
+function applyIndicatorParam(id: string, key: string, value: number): void {
+  const current = prefs.indicators[id];
+  if (!current || current[key] === value) {
+    return;
+  }
+  prefs.indicators[id] = { ...current, [key]: value };
+  savePrefs();
+  syncPaneIndicators();
+}
+
+/** 打开或关闭一个指标；启用列表和参数对所有视图生效，并写入偏好。 */
+function toggleIndicator(id: string): void {
+  const meta = indicatorMeta(id);
+  if (!meta) {
+    return;
+  }
+  if (Object.prototype.hasOwnProperty.call(prefs.indicators, id)) {
+    delete prefs.indicators[id];
+  } else {
+    prefs.indicators[id] = readParamInputs(id);
+  }
+  savePrefs();
+  syncPaneIndicators();
+  syncIndicatorUi();
+}
+
+/** 刷新各视图的指标按钮、菜单选中状态、参数输入框和错误提示。 */
+function syncIndicatorUi(): void {
+  const config = prefs.indicators;
+  const count = Object.keys(config).length;
+  for (const view of paneViews) {
+    view.indEl.textContent = count > 0 ? `指标 ${count}` : '指标';
+    view.indEl.classList.toggle('is-active', count > 0);
+    view.indEl.setAttribute('aria-label', count > 0 ? `技术指标，已开启 ${count} 个` : '技术指标');
+    for (const row of view.indMenu.querySelectorAll<HTMLElement>('.pane-ind-row')) {
+      const id = row.dataset.indicator ?? '';
+      const meta = indicatorMeta(id);
+      const on = Object.prototype.hasOwnProperty.call(config, id);
+      row.classList.toggle('is-active', on);
+      row.querySelector('.pane-ind-toggle')?.setAttribute('aria-pressed', String(on));
+      const paramsBox = row.querySelector<HTMLElement>('.pane-ind-params');
+      if (paramsBox) {
+        paramsBox.hidden = !on;
+      }
+      const errorEl = row.querySelector<HTMLElement>('.pane-ind-error');
+      if (errorEl) {
+        const message = indicatorErrors.get(id) ?? '';
+        errorEl.textContent = message;
+        errorEl.hidden = !message;
+      }
+      if (!meta) {
+        continue;
+      }
+      const resolved = resolveParams({ params: meta.params }, config[id]);
+      for (const input of row.querySelectorAll<HTMLInputElement>('.pane-ind-param-input')) {
+        const key = input.dataset.param ?? '';
+        if (document.activeElement !== input && key in resolved) {
+          input.value = String(resolved[key]);
+        }
+      }
+    }
+  }
+}
+
 function toggleTfMenu(index: number): void {
   const open = tfMenuOpen !== index;
   closeTfMenu();
   if (!open) {
     return;
   }
+  closeIndMenu();
   const view = paneViews[index];
   if (!view) {
     return;
@@ -704,6 +1180,7 @@ function destroyPaneChart(index: number): void {
   paneBars[index] = [];
   const chartState = paneCharts[index];
   if (chartState) {
+    chartState.indicators.dispose();
     try {
       chartState.chart.remove();
     } catch {
@@ -750,6 +1227,11 @@ function createPaneChart(index: number, symbol: string): PaneChart {
     chart,
     candles,
     volume,
+    indicators: new PaneIndicatorView(
+      chart,
+      (config) => buildIndicatorSources(config, customIndicators),
+      handleIndicatorError,
+    ),
     status: 'loading',
     error: '',
     renderedTf: paneTimeframe(SLOTS[index]),
@@ -775,10 +1257,12 @@ function applyChartData(index: number, symbol: string): void {
     chartState.lastSource = '';
     chartState.candles.setData([]);
     chartState.volume.setData([]);
+    chartState.indicators.sync(prefs.indicators, []);
     return;
   }
   chartState.candles.setData(bars.map(candlePoint));
   chartState.volume.setData(bars.map(volumePoint));
+  chartState.indicators.sync(prefs.indicators, bars);
   chartState.status = 'ready';
   chartState.error = '';
   chartState.lastSource = raw[raw.length - 1]?.source ?? '';
@@ -972,6 +1456,9 @@ function renderPanes(): void {
     if (tfMenuOpen === i && (!visible || !pane)) {
       closeTfMenu();
     }
+    if (indMenuOpen === i && (!visible || !pane)) {
+      closeIndMenu();
+    }
     for (const option of view.tfMenu.querySelectorAll<HTMLButtonElement>('.pane-tf-option')) {
       const selected = option.dataset.timeframe === viewTf;
       option.classList.toggle('is-active', selected);
@@ -1087,6 +1574,7 @@ function handleLiveBar(payload: BarEvent): void {
     }
     chartState.candles.update(candlePoint(lastBar));
     chartState.volume.update(volumePoint(lastBar));
+    chartState.indicators.sync(prefs.indicators, paneList);
     chartState.lastSource = bar.source;
     touched = true;
   }
@@ -1243,6 +1731,7 @@ function render(): void {
   renderSidebar(currentState);
   syncLayoutUi();
   syncRailUi();
+  syncIndicatorUi();
 }
 
 function selectPane(index: number): void {
@@ -1357,11 +1846,13 @@ providerBannerRetry.addEventListener('click', () => {
 layoutBtn.addEventListener('click', (event) => {
   event.stopPropagation();
   closeTfMenu();
+  closeIndMenu();
   togglePopover(!popoverOpen);
 });
 
 document.addEventListener('click', (event) => {
   closeTfMenu();
+  closeIndMenu();
   if (!popoverOpen) {
     return;
   }
@@ -1380,6 +1871,7 @@ document.addEventListener('keydown', (event) => {
     togglePopover(false);
   }
   closeTfMenu();
+  closeIndMenu();
 });
 
 sidebarToggle.addEventListener('click', () => {
@@ -1397,6 +1889,7 @@ sidebarClose.addEventListener('click', () => {
 buildRail();
 buildLayoutPopover();
 buildPanes();
+renderCustomIndicatorRows();
 drawingCtl = new DrawingController({
   hosts: [0, 1, 2].map((index) => ({
     getChart: () => paneCharts[index]?.chart ?? null,

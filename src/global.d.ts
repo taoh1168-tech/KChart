@@ -48,6 +48,13 @@ interface BarsRefreshedEvent {
   symbol: string;
 }
 
+interface AiStatusResult {
+  configured: boolean;
+  text: string;
+}
+
+type AiTranslateResult = { ok: true; code: string; model: string } | { ok: false; error: string };
+
 interface KChartBridge {
   getState(): Promise<KChartResult>;
   switchMarket(market: string): Promise<KChartResult>;
@@ -55,6 +62,8 @@ interface KChartBridge {
   removeSymbol(symbol: string): Promise<KChartResult>;
   getBars(symbol: string, timeframe: string): Promise<BarsResult>;
   reconnectProvider(): Promise<KChartResult>;
+  aiStatus(): Promise<AiStatusResult>;
+  translatePine(pine: string): Promise<AiTranslateResult>;
   onBar(callback: (payload: BarEvent) => void): () => void;
   onBarsRefreshed(callback: (payload: BarsRefreshedEvent) => void): () => void;
   onProviderStatus(callback: (payload: ProviderStatus) => void): () => void;

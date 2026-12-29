@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { BarInput, MarketStore } from './market-store.js';
 import { MARKET_CHANNELS } from './us-market.js';
 import type { ProviderState, ProviderStatus } from './us-market.js';
@@ -10,6 +12,11 @@ const EASTMONEY_URL = 'https://push2his.eastmoney.com/api/qt/stock/kline/get';
 // 东财多日分时（1 分钟）：最多返回最近 5 个交易日。
 const EASTMONEY_TRENDS_URL = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get';
 const TRENDS_DAYS = 5;
+// 收盘后自动回填最近 5 日 1 分钟 K 线的时间（北京时间 15:05 后）。
+const CLOSE_BACKFILL_AFTER_MINUTES = 15 * 60 + 5;
+const CLOSE_BACKFILL_CHECK_MS = 60_000;
+// 同一代码短时间重复请求时跳过 1 分钟回填，避免启动回填和可见代码回填重复请求。
+const MINUTE_BACKFILL_REFRESH_MS = 10 * 60 * 1000;
 // 快照轮询间隔（docs/data-source-plan.md：每 3–5 秒一次批量请求）。
 const POLL_MS = 3000;
 // 快照时间比当前时间早超过这个值就视为休市旧数据，不合成实时 K 线。
@@ -19,6 +26,39 @@ const SOURCE_TENCENT = 'tencent_snapshot';
 const SOURCE_SINA = 'sina_snapshot';
 const SOURCE_EASTMONEY = 'eastmoney_1m';
 const SOURCE_EASTMONEY_DAILY = 'eastmoney_1d';
+const SOURCE_EASTMONEY_5M = 'eastmoney_5m';
+const SOURCE_BAOSTOCK_5M = 'baostock_5m';
+// 同一代码短时间重复请求时跳过 5 分钟回填。
+const FIVE_MIN_REFRESH_MS = 10 * 60 * 1000;
+// Baostock 通过本机 Python 库调用：首次取约 5 年 5 分钟历史，之后只补最近变化。
+const BAOSTOCK_LOOKBACK_MS = 5 * 365 * 24 * 3600 * 1000;
+const BAOSTOCK_TIMEOUT_MS = 120_000;
+const BAOSTOCK_MARKER = '__KCHART_JSON__';
+const BAOSTOCK_SCRIPT = `
+import sys, json
+import baostock as bs
+code, start, end = sys.argv[1], sys.argv[2], sys.argv[3]
+login = bs.login()
+if login.error_code != '0':
+    print('${BAOSTOCK_MARKER}' + json.dumps({'ok': False, 'error': login.error_msg}))
+    sys.exit(0)
+try:
+    fields = 'date,time,open,high,low,close,volume,amount'
+    result = bs.query_history_k_data_plus(code, fields, start_date=start, end_date=end, frequency='5', adjustflag='2')
+    if result.error_code != '0':
+        # 个别账号/代码不支持分钟前复权时，退回不复权。
+        result = bs.query_history_k_data_plus(code, fields, start_date=start, end_date=end, frequency='5', adjustflag='3')
+    if result.error_code != '0':
+        print('${BAOSTOCK_MARKER}' + json.dumps({'ok': False, 'error': result.error_msg}))
+    else:
+        rows = []
+        while result.next():
+            rows.append(result.get_row_data())
+        print('${BAOSTOCK_MARKER}' + json.dumps({'ok': True, 'rows': rows}))
+finally:
+    bs.logout()
+`;
+const execFileAsync = promisify(execFile);
 // 6 位代码（600519、399001），或带交易所前缀的指数代码（SH000001、SZ399001）。
 const SYMBOL_PATTERN = /^(SH|SZ|BJ)?\d{6}$/;
 
@@ -100,6 +140,15 @@ function apiKey(symbol: string): string {
   return `${exchangePrefix(symbol)}${rawCode(symbol)}`;
 }
 
+/** Baostock 代码，例如 sh.600519、sh.000001、sz.399001；北交所暂不支持，返回 null。 */
+function baostockCode(symbol: string): string | null {
+  const prefix = exchangePrefix(symbol);
+  if (prefix === 'bj') {
+    return null;
+  }
+  return `${prefix}.${rawCode(symbol)}`;
+}
+
 /** 东财 secid：沪市 1.，深市和北交所 0.。 */
 function eastmoneySecid(symbol: string): string {
   return `${exchangePrefix(symbol) === 'sh' ? '1' : '0'}.${rawCode(symbol)}`;
@@ -114,6 +163,23 @@ function beijingTime(date: string, time: string): number | null {
   }
   const ms = Date.parse(`${compact}T${parts[1]}:${parts[2]}:${parts[3] ?? '00'}+08:00`);
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+/** 北京时间的日期、星期（0=周日）和当天分钟数。 */
+function beijingClock(nowMs: number): { dateKey: string; weekday: number; minutes: number } {
+  const beijing = new Date(nowMs + 8 * 3600 * 1000);
+  const dateKey = `${beijing.getUTCFullYear()}-${String(beijing.getUTCMonth() + 1).padStart(2, '0')}-${String(beijing.getUTCDate()).padStart(2, '0')}`;
+  return {
+    dateKey,
+    weekday: beijing.getUTCDay(),
+    minutes: beijing.getUTCHours() * 60 + beijing.getUTCMinutes(),
+  };
+}
+
+/** 是否已过 A 股工作日收盘时间（北京时间 15:05）。 */
+function isAfterSessionClose(nowMs: number): boolean {
+  const clock = beijingClock(nowMs);
+  return clock.weekday >= 1 && clock.weekday <= 5 && clock.minutes >= CLOSE_BACKFILL_AFTER_MINUTES;
 }
 
 function parseTencentSnapshot(text: string): Map<string, Snapshot> {
@@ -214,8 +280,12 @@ export class CnMarketData {
   private polling = false;
   private notice = '';
 
-  private queue: string[] = [];
+  private queue: Array<{ symbol: string; includeDaily: boolean }> = [];
   private historyBusy = false;
+  private minuteFetchedAt = new Map<string, number>();
+  private fiveMinFetchedAt = new Map<string, number>();
+  private closeTimer: NodeJS.Timeout | null = null;
+  private lastCloseBackfillDate = '';
   private namesBusy = false;
   private namesQueued = false;
 
@@ -264,11 +334,22 @@ export class CnMarketData {
     this.live.clear();
     this.queue = [];
     this.historyBusy = false;
+    this.minuteFetchedAt.clear();
+    this.fiveMinFetchedAt.clear();
+    this.lastCloseBackfillDate = '';
     this.stopPolling();
     this.symbols = this.readSymbols();
     // 不直接轮询自选：等界面报告当前图表里可见的代码（见 setVisibleSymbols）。
     this.setBase('idle', '等待图表显示代码', '');
     void this.refreshNames();
+    // 每次启动回填自选全部代码最近 5 个交易日的 1 分钟 K 线；已有数据不会重复写入。
+    const now = Date.now();
+    if (isAfterSessionClose(now)) {
+      // 启动时已经回填过，今天收盘后不再重复触发。
+      this.lastCloseBackfillDate = beijingClock(now).dateKey;
+    }
+    this.enqueueHistory(this.symbols, false);
+    this.closeTimer = setInterval(() => this.checkCloseBackfill(), CLOSE_BACKFILL_CHECK_MS);
   }
 
   stop(): void {
@@ -280,6 +361,13 @@ export class CnMarketData {
     this.visibleSymbols = [];
     this.live.clear();
     this.queue = [];
+    this.minuteFetchedAt.clear();
+    this.fiveMinFetchedAt.clear();
+    this.lastCloseBackfillDate = '';
+    if (this.closeTimer) {
+      clearInterval(this.closeTimer);
+      this.closeTimer = null;
+    }
     this.notice = '';
     this.stopPolling();
     this.setBase('idle', 'A 股行情已停止', '');
@@ -333,7 +421,9 @@ export class CnMarketData {
     }
     this.symbols = this.readSymbols();
     this.visibleSymbols = this.visibleSymbols.filter((item) => item !== symbol);
-    this.queue = this.queue.filter((item) => item !== symbol);
+    this.queue = this.queue.filter((item) => item.symbol !== symbol);
+    this.minuteFetchedAt.delete(symbol);
+    this.fiveMinFetchedAt.delete(symbol);
     this.live.delete(symbol);
     this.reconcile();
   }
@@ -678,28 +768,54 @@ export class CnMarketData {
 
   /* ---------- 东财历史回填 ---------- */
 
-  private enqueueHistory(symbols: string[]): void {
-    const pending = new Set(this.queue);
+  private enqueueHistory(symbols: string[], includeDaily = true): void {
+    const pending = new Map(this.queue.map((item) => [item.symbol, item]));
     for (const symbol of symbols) {
-      if (!pending.has(symbol) && this.symbols.includes(symbol)) {
-        this.queue.push(symbol);
-        pending.add(symbol);
+      if (!this.symbols.includes(symbol)) {
+        continue;
       }
+      const existing = pending.get(symbol);
+      if (existing) {
+        if (includeDaily) {
+          existing.includeDaily = true;
+        }
+        continue;
+      }
+      const item = { symbol, includeDaily };
+      this.queue.push(item);
+      pending.set(symbol, item);
     }
     if (!this.historyBusy) {
       void this.runHistory();
     }
   }
 
+  /** 工作日收盘后（北京时间 15:05 起）回填自选全部代码最近 5 日的 1 分钟 K 线，每天一次。 */
+  private checkCloseBackfill(): void {
+    if (!this.active) {
+      return;
+    }
+    const now = Date.now();
+    const dateKey = beijingClock(now).dateKey;
+    if (!isAfterSessionClose(now) || this.lastCloseBackfillDate === dateKey) {
+      return;
+    }
+    this.lastCloseBackfillDate = dateKey;
+    this.symbols = this.readSymbols();
+    // 收盘回填必须取到收盘后的最新 5 日数据：清掉 10 分钟去重记录，启动或可见代码刚取过也再取一次。
+    this.minuteFetchedAt.clear();
+    this.enqueueHistory(this.symbols, false);
+  }
+
   private async runHistory(): Promise<void> {
     this.historyBusy = true;
     try {
       while (this.active && this.queue.length > 0) {
-        const symbol = this.queue.shift() as string;
-        if (!this.symbols.includes(symbol)) {
+        const item = this.queue.shift();
+        if (!item || !this.symbols.includes(item.symbol)) {
           continue;
         }
-        await this.fetchHistory(symbol);
+        await this.fetchHistory(item.symbol, item.includeDaily);
         if (this.queue.length > 0) {
           await sleep(150);
         }
@@ -712,45 +828,192 @@ export class CnMarketData {
     }
   }
 
-  private async fetchHistory(symbol: string): Promise<void> {
+  private async fetchHistory(symbol: string, includeDaily = true, include5m = includeDaily): Promise<void> {
     let minuteAdded = false;
     let dailyAdded = false;
+    let fiveMinAdded = false;
     let failed: unknown = null;
-    try {
-      const bars = await this.fetchMinuteHistory(symbol);
-      if (!this.active) {
-        return;
+    let baostockFailed: unknown = null;
+    const now = Date.now();
+    const lastMinute = this.minuteFetchedAt.get(symbol) ?? 0;
+    if (now - lastMinute >= MINUTE_BACKFILL_REFRESH_MS) {
+      this.minuteFetchedAt.set(symbol, now);
+      try {
+        const bars = await this.fetchMinuteHistory(symbol);
+        if (!this.active) {
+          return;
+        }
+        if (bars.length > 0) {
+          minuteAdded = this.saveBars(symbol, bars, '1m', SOURCE_EASTMONEY);
+        }
+      } catch (error) {
+        failed = error;
       }
-      if (bars.length > 0) {
-        minuteAdded = this.saveBars(symbol, bars, '1m', SOURCE_EASTMONEY);
-      }
-    } catch (error) {
-      failed = error;
     }
-    try {
-      const bars = await this.fetchDailyHistory(symbol);
-      if (!this.active) {
-        return;
+    if (includeDaily) {
+      try {
+        const bars = await this.fetchDailyHistory(symbol);
+        if (!this.active) {
+          return;
+        }
+        if (bars.length > 0) {
+          dailyAdded = this.saveBars(symbol, bars, '1D', SOURCE_EASTMONEY_DAILY);
+        }
+      } catch (error) {
+        failed = failed ?? error;
       }
-      if (bars.length > 0) {
-        dailyAdded = this.saveBars(symbol, bars, '1D', SOURCE_EASTMONEY_DAILY);
-      }
-    } catch (error) {
-      failed = failed ?? error;
     }
     if (!this.active) {
       return;
     }
-    if (minuteAdded || dailyAdded) {
+    if (include5m) {
+      const last5 = this.fiveMinFetchedAt.get(symbol) ?? 0;
+      if (now - last5 >= FIVE_MIN_REFRESH_MS) {
+        this.fiveMinFetchedAt.set(symbol, now);
+        // 最近一段 5 分钟历史用东财，长期历史用 Baostock。
+        try {
+          const bars = await this.fetchEastmoney5m(symbol);
+          if (!this.active) {
+            return;
+          }
+          if (bars.length > 0) {
+            fiveMinAdded = this.saveBars(symbol, bars, '5m', SOURCE_EASTMONEY_5M) || fiveMinAdded;
+          }
+        } catch (error) {
+          failed = failed ?? error;
+        }
+        if (!this.active) {
+          return;
+        }
+        try {
+          const bars = await this.fetchBaostock5m(symbol);
+          if (!this.active) {
+            return;
+          }
+          if (bars.length > 0) {
+            fiveMinAdded = this.saveBars(symbol, bars, '5m', SOURCE_BAOSTOCK_5M) || fiveMinAdded;
+          }
+        } catch (error) {
+          baostockFailed = error;
+        }
+      }
+    }
+    if (!this.active) {
+      return;
+    }
+    if (minuteAdded || dailyAdded || fiveMinAdded) {
       this.notify(MARKET_CHANNELS.refreshed, { symbol });
     }
     if (failed) {
       this.setNotice(
         `A 股历史 K 线获取失败（${symbol}）：${failed instanceof Error ? failed.message : String(failed)}`,
       );
+    } else if (baostockFailed) {
+      this.setNotice(
+        `Baostock 5 分钟历史获取失败（${symbol}）：${baostockFailed instanceof Error ? baostockFailed.message : String(baostockFailed)}；5 分钟图暂用东财最近数据`,
+      );
     } else if (this.notice) {
       this.setNotice('');
     }
+  }
+
+  /** 东财 5 分钟 K 线（最近一段，约 1–2 个月，前复权）。 */
+  private async fetchEastmoney5m(symbol: string): Promise<ParsedBar[]> {
+    const url =
+      `${EASTMONEY_URL}?secid=${eastmoneySecid(symbol)}&ut=fa5fd1943c7b386f172d6893dbfba10b` +
+      '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57' +
+      '&klt=5&fqt=1&beg=0&end=20500101&lmt=1000000';
+    const rows = await this.fetchEastmoneyRows(url, 'klines');
+    const bars: ParsedBar[] = [];
+    for (const row of rows) {
+      if (typeof row !== 'string') {
+        continue;
+      }
+      const fields = row.split(',');
+      if (fields.length < 6) {
+        continue;
+      }
+      const [day, hm] = fields[0].split(' ');
+      const ts = day && hm ? beijingTime(day, hm) : null;
+      const open = numberField(fields[1]);
+      const close = numberField(fields[2]);
+      const high = numberField(fields[3]);
+      const low = numberField(fields[4]);
+      const volume = numberField(fields[5]) ?? 0;
+      if (ts === null || open === null || close === null || high === null || low === null || close <= 0) {
+        continue;
+      }
+      bars.push({ ts, open, high, low, close, volume });
+    }
+    return bars;
+  }
+
+  /** Baostock 5 分钟历史（前复权，约 5 年）：首次取 5 年，之后从已有最后一天前 3 天补起。 */
+  private async fetchBaostock5m(symbol: string): Promise<ParsedBar[]> {
+    const code = baostockCode(symbol);
+    if (!code) {
+      return [];
+    }
+    const now = Date.now();
+    const range = this.store.sourceRange(symbol, '5m', SOURCE_BAOSTOCK_5M);
+    const start = beijingClock(
+      range.lastTs > 0 ? (range.lastTs - 3 * 24 * 3600) * 1000 : now - BAOSTOCK_LOOKBACK_MS,
+    ).dateKey;
+    const end = beijingClock(now).dateKey;
+    const python = process.env.KCHART_PYTHON || 'python';
+    let stdout = '';
+    try {
+      const result = await execFileAsync(python, ['-X', 'utf8', '-c', BAOSTOCK_SCRIPT, code, start, end], {
+        timeout: BAOSTOCK_TIMEOUT_MS,
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+        encoding: 'utf8',
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      });
+      stdout = String(result.stdout ?? '');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const stderr = (error as { stderr?: unknown }).stderr;
+      const extra = typeof stderr === 'string' && stderr.trim() ? `：${stderr.trim().slice(0, 200)}` : '';
+      throw new Error(`调用 Baostock 失败（${detail.slice(0, 120)}${extra}）`);
+    }
+    const line = stdout.split(/\r?\n/).find((item) => item.startsWith(BAOSTOCK_MARKER));
+    if (!line) {
+      throw new Error('Baostock 返回格式不对');
+    }
+    const payload = JSON.parse(line.slice(BAOSTOCK_MARKER.length)) as {
+      ok?: unknown;
+      error?: unknown;
+      rows?: unknown;
+    };
+    if (!payload.ok) {
+      throw new Error(String(payload.error ?? 'Baostock 登录或查询失败'));
+    }
+    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+    const bars: ParsedBar[] = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length < 7) {
+        continue;
+      }
+      const date = String(row[0] ?? '');
+      const rawTime = String(row[1] ?? '');
+      if (rawTime.length < 12) {
+        continue;
+      }
+      const day = date.length >= 8 ? date : rawTime.slice(0, 8);
+      const ts = beijingTime(day, `${rawTime.slice(8, 10)}:${rawTime.slice(10, 12)}`);
+      const open = numberField(row[2]);
+      const high = numberField(row[3]);
+      const low = numberField(row[4]);
+      const close = numberField(row[5]);
+      // Baostock 成交量单位是股，这里换成手，和东财/腾讯一致。
+      const volume = (numberField(row[6]) ?? 0) / 100;
+      if (ts === null || open === null || high === null || low === null || close === null || close <= 0) {
+        continue;
+      }
+      bars.push({ ts, open, high, low, close, volume });
+    }
+    return bars;
   }
 
   private saveBars(symbol: string, bars: ParsedBar[], timeframe: string, source: string): boolean {

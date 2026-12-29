@@ -178,7 +178,7 @@ export class MarketStore {
     // 同一分钟只存一个来源。优先级（高到低）：
     // 加密：binance_ws（Binance 实时） > bybit_ws（Bybit 备份实时） > binance_rest（Binance 历史） > bybit_rest（Bybit 历史）。
     // 实时流必须高于历史回填，否则备份源实时 K 线会被回填的同一分钟数据挡住。
-    // A 股：tencent_snapshot（腾讯快照合成） > sina_snapshot（新浪快照备份） > eastmoney_1m / eastmoney_1d（东财历史）。
+    // A 股：tencent_snapshot（腾讯快照合成） > sina_snapshot（新浪快照备份） > eastmoney_1m / eastmoney_1d / eastmoney_5m（东财历史） > baostock_5m（Baostock 长期 5 分钟历史）。
     // 美股：massive_sip（Massive 收盘全市场） > alpaca_sip（Alpaca 全市场 SIP） > alpaca_iex（IEX 实时）
     // > tiingo_24x5（Tiingo 24x5 衍生） > tiingo_iex（Tiingo IEX）。
     // 同级覆盖（同一来源刷新）；低优先级不覆盖高优先级。Massive 收盘回补用于校正当天数据，Tiingo 只填空缺。
@@ -197,6 +197,7 @@ export class MarketStore {
                WHEN 'sina_snapshot' THEN 12
                WHEN 'eastmoney_1m' THEN 11
                WHEN 'eastmoney_1d' THEN 11
+               WHEN 'eastmoney_5m' THEN 11
                WHEN 'binance_ws' THEN 10
                WHEN 'bybit_ws' THEN 9
                WHEN 'binance_rest' THEN 8
@@ -205,6 +206,7 @@ export class MarketStore {
                WHEN 'alpaca_sip' THEN 5
                WHEN 'alpaca_iex' THEN 4
                WHEN 'tiingo_24x5' THEN 3
+               WHEN 'baostock_5m' THEN 3
                WHEN 'tiingo_iex' THEN 2
                ELSE 1
              END)
@@ -214,6 +216,7 @@ export class MarketStore {
                WHEN 'sina_snapshot' THEN 12
                WHEN 'eastmoney_1m' THEN 11
                WHEN 'eastmoney_1d' THEN 11
+               WHEN 'eastmoney_5m' THEN 11
                WHEN 'binance_ws' THEN 10
                WHEN 'bybit_ws' THEN 9
                WHEN 'binance_rest' THEN 8
@@ -222,6 +225,7 @@ export class MarketStore {
                WHEN 'alpaca_sip' THEN 5
                WHEN 'alpaca_iex' THEN 4
                WHEN 'tiingo_24x5' THEN 3
+               WHEN 'baostock_5m' THEN 3
                WHEN 'tiingo_iex' THEN 2
                ELSE 1
              END)
@@ -258,6 +262,19 @@ export class MarketStore {
       .prepare('SELECT COUNT(*) AS count, MIN(ts) AS first FROM bars WHERE symbol = ? AND timeframe = ?')
       .get(symbol, timeframe) as unknown as { count?: number; first?: number | null } | undefined;
     return { count: Number(row?.count ?? 0), firstTs: Number(row?.first ?? 0) };
+  }
+
+  /** 某来源在某代码某周期里的最早和最晚时间（秒）；没有数据时都为 0。 */
+  sourceRange(symbol: string, timeframe: string, source: string): { firstTs: number; lastTs: number } {
+    const db = this.requireBarsDb();
+    const row = db
+      .prepare(
+        'SELECT MIN(ts) AS first, MAX(ts) AS last FROM bars WHERE symbol = ? AND timeframe = ? AND source = ?',
+      )
+      .get(symbol, timeframe, source) as unknown as
+      | { first?: number | null; last?: number | null }
+      | undefined;
+    return { firstTs: Number(row?.first ?? 0), lastTs: Number(row?.last ?? 0) };
   }
 
   getBars(symbol: string, timeframe = '1m', limit = 5000): BarRow[] {

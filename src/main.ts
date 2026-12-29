@@ -280,6 +280,8 @@ const paneBars: BarRow[][] = [[], [], []];
 const barsCache = new Map<string, BarRow[]>();
 /** A 股日线历史（东财日线，1D 视图专用），与 1 分钟缓存分开。 */
 const dailyCache = new Map<string, BarRow[]>();
+/** A 股 5 分钟历史（Baostock 长期 + 东财最近），与 1 分钟缓存分开。 */
+const fiveMinCache = new Map<string, BarRow[]>();
 
 function savePrefs(): void {
   try {
@@ -1178,6 +1180,57 @@ function aggregateBars(bars: BarRow[], tf: string): BarRow[] {
   return out;
 }
 
+/** A 股 5 分钟 K 线时间：用结束时间标记，例如 09:35、09:40 … 11:30、13:05 … 15:00（北京时间）。 */
+function cn5mBucket(time: number): number {
+  const minute = Math.floor(time / 60);
+  const beijingMinute = ((minute + 8 * 60) % 1440 + 1440) % 1440;
+  let bucketMinute = Math.ceil(beijingMinute / 5) * 5;
+  if (bucketMinute <= 9 * 60 + 30) {
+    bucketMinute = 9 * 60 + 35;
+  }
+  if (bucketMinute > 11 * 60 + 30 && bucketMinute < 13 * 60 + 5) {
+    bucketMinute = 13 * 60 + 5;
+  }
+  const dayStartMinute = minute - beijingMinute;
+  return (dayStartMinute + bucketMinute - 8 * 60) * 60;
+}
+
+/** 把 A 股 1 分钟 K 线（最近 5 日 + 腾讯实时）合成为 5 分钟 K 线。 */
+function aggregateCn5mFromMinutes(bars: BarRow[]): BarRow[] {
+  const out: BarRow[] = [];
+  for (const bar of bars) {
+    const bucket = cn5mBucket(bar.time);
+    // 东财 1 分钟合成后在 5 分钟图上统一标为东财 5 分钟来源。
+    const source = bar.source === 'eastmoney_1m' ? 'eastmoney_5m' : bar.source;
+    const last = out[out.length - 1];
+    if (last && last.time === bucket) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+      last.volume += bar.volume;
+      last.source = source;
+    } else {
+      out.push({ ...bar, time: bucket, source });
+    }
+  }
+  return out;
+}
+
+/** 把最近 1 分钟合成的 5 分钟 K 线覆盖到长期 5 分钟历史上。 */
+function mergeCn5mBars(history: BarRow[], recent: BarRow[]): BarRow[] {
+  if (recent.length === 0) {
+    return history;
+  }
+  const map = new Map<number, BarRow>();
+  for (const bar of history) {
+    map.set(bar.time, bar);
+  }
+  for (const bar of recent) {
+    map.set(bar.time, bar);
+  }
+  return [...map.values()].sort((a, b) => a.time - b.time);
+}
+
 function candlePoint(bar: BarRow): CandlestickData<UTCTimestamp> {
   return {
     time: bar.time as UTCTimestamp,
@@ -1271,15 +1324,24 @@ function paneUsesDailyHistory(tf: string): boolean {
   return state?.activeMarket === 'cn' && tf === '1D';
 }
 
+function paneUsesCn5m(tf: string): boolean {
+  return state?.activeMarket === 'cn' && tf === '5m';
+}
+
 function applyChartData(index: number, symbol: string): void {
   const chartState = paneCharts[index];
   if (!chartState || chartState.symbol !== symbol) {
     return;
   }
   const tf = paneTimeframe(SLOTS[index]);
-  const raw = (paneUsesDailyHistory(tf) ? dailyCache.get(symbol) : barsCache.get(symbol)) ?? [];
+  const cn5m = paneUsesCn5m(tf);
+  const raw = paneUsesDailyHistory(tf)
+    ? dailyCache.get(symbol) ?? []
+    : cn5m
+      ? mergeCn5mBars(fiveMinCache.get(symbol) ?? [], aggregateCn5mFromMinutes(barsCache.get(symbol) ?? []))
+      : barsCache.get(symbol) ?? [];
   chartState.renderedTf = tf;
-  const bars = aggregateBars(raw, tf);
+  const bars = cn5m ? raw : aggregateBars(raw, tf);
   paneBars[index] = bars;
   if (bars.length === 0) {
     chartState.status = 'empty';
@@ -1320,7 +1382,46 @@ function requestPaneBars(index: number, symbol: string, showLoading: boolean): v
     chartState.status = 'loading';
     chartState.error = '';
   }
-  const fetchTf = paneUsesDailyHistory(paneTimeframe(SLOTS[index])) ? '1D' : '1m';
+  const viewTf = paneTimeframe(SLOTS[index]);
+  if (paneUsesCn5m(viewTf)) {
+    // A 股 5 分钟：长期历史取 5m（Baostock + 东财），同时取 1m 用于腾讯实时和最近 5 日合成。
+    Promise.all([window.kchart.getBars(symbol, '5m'), window.kchart.getBars(symbol, '1m')])
+      .then(([fiveResult, oneResult]) => {
+        if (loadTokens[index] !== token) {
+          return;
+        }
+        const current = paneCharts[index];
+        if (!current || current.symbol !== symbol) {
+          return;
+        }
+        if (!fiveResult.ok || !oneResult.ok) {
+          if (current.status !== 'ready') {
+            current.status = 'error';
+            current.error = !fiveResult.ok ? fiveResult.error : !oneResult.ok ? oneResult.error : '';
+            renderPanes();
+          }
+          return;
+        }
+        fiveMinCache.set(symbol, fiveResult.bars);
+        barsCache.set(symbol, oneResult.bars);
+        applyChartData(index, symbol);
+        renderPanes();
+      })
+      .catch((error: unknown) => {
+        if (loadTokens[index] !== token) {
+          return;
+        }
+        const current = paneCharts[index];
+        if (!current || current.symbol !== symbol) {
+          return;
+        }
+        current.status = 'error';
+        current.error = error instanceof Error ? error.message : String(error);
+        renderPanes();
+      });
+    return;
+  }
+  const fetchTf = paneUsesDailyHistory(viewTf) ? '1D' : '1m';
   window.kchart
     .getBars(symbol, fetchTf)
     .then((result) => {
@@ -1462,6 +1563,18 @@ function sourceBadge(source: string): SourceBadge {
         text: '东财 · 日线历史',
         title: '来源：东方财富 push2his 日线（等比前复权，非官方接口，仅个人研究）',
       };
+    case 'eastmoney_5m':
+      return {
+        cls: 'is-delayed',
+        text: '东财 · 5 分钟历史',
+        title: '来源：东方财富 push2his 5 分钟 K 线（最近一段，前复权，非官方接口，仅个人研究）',
+      };
+    case 'baostock_5m':
+      return {
+        cls: 'is-delayed',
+        text: 'Baostock · 5 分钟历史',
+        title: '来源：Baostock 5 分钟 K 线（前复权，约 5 年；个人研究使用）',
+      };
     default:
       return { cls: 'is-delayed', text: source, title: `来源：${source}` };
   }
@@ -1520,7 +1633,9 @@ function renderPanes(): void {
     } else {
       const chartState = paneCharts[i];
       if (chartState && chartState.status === 'ready' && chartState.renderedTf !== viewTf) {
-        if (paneUsesDailyHistory(viewTf) && !dailyCache.has(pane.symbol)) {
+        const needsDaily = paneUsesDailyHistory(viewTf) && !dailyCache.has(pane.symbol);
+        const needs5m = paneUsesCn5m(viewTf) && (!fiveMinCache.has(pane.symbol) || !barsCache.has(pane.symbol));
+        if (needsDaily || needs5m) {
           requestPaneBars(i, pane.symbol, true);
         } else {
           applyChartData(i, pane.symbol);
@@ -1643,11 +1758,12 @@ function handleLiveBar(payload: BarEvent): void {
     if (!pane || pane.symbol !== symbol || !chartState || chartState.status !== 'ready') {
       continue;
     }
+    const liveTf = paneTimeframe(SLOTS[i]);
     // A 股日线用东财日线历史，不用 1 分钟数据重算。
-    if (paneUsesDailyHistory(paneTimeframe(SLOTS[i]))) {
+    if (paneUsesDailyHistory(liveTf)) {
       continue;
     }
-    const bars = aggregateBars(cached, paneTimeframe(SLOTS[i]));
+    const bars = paneUsesCn5m(liveTf) ? aggregateCn5mFromMinutes(cached) : aggregateBars(cached, liveTf);
     const lastBar = bars[bars.length - 1];
     if (!lastBar) {
       continue;
@@ -1799,6 +1915,7 @@ function render(): void {
         }
         barsCache.clear();
         dailyCache.clear();
+        fiveMinCache.clear();
         panes = [null, null, null];
         activeSlot = 0;
         drawingCtl?.cancelTransient();

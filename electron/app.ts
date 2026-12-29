@@ -158,7 +158,9 @@ function registerIpc(): void {
     try {
       const normalized = normalizeSymbol(symbol);
       const tf = typeof timeframe === 'string' && timeframe ? timeframe : '1m';
-      return { ok: true, bars: getStore().getBars(normalized, tf, 5000) };
+      // A 股 5 分钟图包含 Baostock 长期历史，最多返回 6 万根；其他周期仍为 5000 根。
+      const limit = tf === '5m' ? 60_000 : 5000;
+      return { ok: true, bars: getStore().getBars(normalized, tf, limit) };
     } catch (error) {
       return { ok: false, error: errorText(error) };
     }

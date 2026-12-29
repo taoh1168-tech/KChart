@@ -45,11 +45,48 @@ export interface IndicatorLevel {
   title?: string;
 }
 
-/** 指标输出声明：画在主图还是副图，有哪些线或柱，以及辅助水平线。 */
+export type IndicatorMarkerShape = 'arrowUp' | 'arrowDown' | 'labelUp' | 'labelDown' | 'diamond' | 'circle' | 'square';
+
+/** 信号标记（对应 Pine 的 plotshape / plotchar / label.new）。 */
+export interface IndicatorMarker {
+  time: number;
+  /** above/below 画在 K 线上方或下方；at 画在 price 指定的价格处。 */
+  position: 'above' | 'below' | 'at';
+  price?: number;
+  shape: IndicatorMarkerShape;
+  color?: string;
+  /** 标记旁的文字，最多 8 个字符。 */
+  text?: string;
+  textColor?: string;
+}
+
+/** 两条线之间的填色（对应 Pine 的 fill），a/b 是 series 的 id。 */
+export interface IndicatorFill {
+  a: string;
+  b: string;
+  color?: string;
+  /** 逐根 K 线的填色（对应 color.new(逐根变化的颜色, t)）；必须与 bars 等长，null 或无效值用 color 兜底。 */
+  colors?: Array<string | null>;
+}
+
+/** 矩形箱体（对应 Pine 的 box.new），left/right 是 K 线时间。 */
+export interface IndicatorBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  color?: string;
+  borderColor?: string;
+}
+
+/** 指标输出声明：画在主图还是副图，有哪些线或柱，以及辅助水平线、信号标记、填色和箱体。 */
 export interface IndicatorOutput {
   pane: IndicatorPane;
   series: IndicatorSeriesDecl[];
   levels?: IndicatorLevel[];
+  markers?: IndicatorMarker[];
+  fills?: IndicatorFill[];
+  boxes?: IndicatorBox[];
 }
 
 export interface IndicatorParam {
@@ -145,6 +182,122 @@ function ema(src: Series, length: number): Series {
     out[i] = prev;
   }
   return out;
+}
+
+/** 加权移动平均：窗口内按 1..length 加权。 */
+function wma(src: Series, length: number): Series {
+  const n = src.length;
+  const out: Series = new Array<number | null>(n).fill(null);
+  const len = Math.floor(length);
+  if (len < 1 || n === 0) {
+    return out;
+  }
+  const denom = (len * (len + 1)) / 2;
+  for (let i = len - 1; i < n; i += 1) {
+    let acc = 0;
+    let ok = true;
+    for (let j = 0; j < len; j += 1) {
+      const v = valueAt(src, i - len + 1 + j);
+      if (Number.isNaN(v)) {
+        ok = false;
+        break;
+      }
+      acc += v * (j + 1);
+    }
+    if (ok) {
+      out[i] = acc / denom;
+    }
+  }
+  return out;
+}
+
+/** 成交量加权移动平均：sum(src * volume) / sum(volume)。 */
+function vwma(bars: IndicatorBar[], src: Series, length: number): Series {
+  const n = bars.length;
+  const out: Series = new Array<number | null>(n).fill(null);
+  const len = Math.floor(length);
+  if (len < 1 || n === 0) {
+    return out;
+  }
+  for (let i = len - 1; i < n; i += 1) {
+    let pv = 0;
+    let vol = 0;
+    let ok = true;
+    for (let j = i - len + 1; j <= i; j += 1) {
+      const v = valueAt(src, j);
+      const b = bars[j];
+      if (Number.isNaN(v) || !b || !Number.isFinite(b.volume)) {
+        ok = false;
+        break;
+      }
+      pv += v * b.volume;
+      vol += b.volume;
+    }
+    if (ok && vol > 0) {
+      out[i] = pv / vol;
+    }
+  }
+  return out;
+}
+
+/** Hull 移动平均：WMA(2 * WMA(src, n/2) - WMA(src, n), sqrt(n))。 */
+function hma(src: Series, length: number): Series {
+  const n = src.length;
+  const len = Math.floor(length);
+  if (len < 1 || n === 0) {
+    return new Array<number | null>(n).fill(null);
+  }
+  const half = wma(src, Math.max(1, Math.round(len / 2)));
+  const whole = wma(src, len);
+  const diff: Series = new Array<number | null>(n).fill(null);
+  for (let i = 0; i < n; i += 1) {
+    const h = half[i];
+    const w = whole[i];
+    if (h !== null && h !== undefined && w !== null && w !== undefined) {
+      diff[i] = 2 * h - w;
+    }
+  }
+  return wma(diff, Math.max(1, Math.round(Math.sqrt(len))));
+}
+
+/** 顺势指标：CCI = (src - SMA(src)) / (0.015 * SMA(|src - SMA(src)|))，和 Pine 的 ta.cci 一致；src 传 bars 时用典型价 hlc3。 */
+function cci(src: IndicatorBar[] | Series, length: number): Series {
+  const values: Series = isBars(src) ? hlc3(src) : src;
+  const n = values.length;
+  const out: Series = new Array<number | null>(n).fill(null);
+  const len = Math.floor(length);
+  if (len < 1 || n === 0) {
+    return out;
+  }
+  const mean = sma(values, len);
+  const diff: Series = new Array<number | null>(n).fill(null);
+  for (let i = 0; i < n; i += 1) {
+    const m = mean[i];
+    if (m === null || m === undefined) {
+      continue;
+    }
+    const v = valueAt(values, i);
+    if (!Number.isNaN(v)) {
+      diff[i] = Math.abs(v - m);
+    }
+  }
+  const dev = sma(diff, len);
+  for (let i = len - 1; i < n; i += 1) {
+    const m = mean[i];
+    const d = dev[i];
+    const v = valueAt(values, i);
+    if (m === null || m === undefined || d === null || d === undefined || Number.isNaN(v) || d <= 0) {
+      continue;
+    }
+    out[i] = (v - m) / (0.015 * d);
+  }
+  return out;
+}
+
+/** 区分传进来的是 K 线数组还是价格序列。 */
+function isBars(input: IndicatorBar[] | Series): input is IndicatorBar[] {
+  const first = input[0] as unknown;
+  return typeof first === 'object' && first !== null;
 }
 
 /** Wilder 平滑（Pine 的 ta.rma）：用简单平均做种子，再按 alpha = 1/length 递推。 */
@@ -476,6 +629,7 @@ function ohlc4(bars: IndicatorBar[]): Series {
 export const ta = {
   sma,
   ema,
+  wma,
   rma,
   stdev,
   highest,
@@ -486,6 +640,9 @@ export const ta = {
   crossunder,
   tr,
   atr,
+  vwma,
+  hma,
+  cci,
   rsi,
   macd,
   bollinger,
@@ -790,9 +947,13 @@ export function computeIndicator(
 export const FORBIDDEN_IN_CODE =
   /\b(fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|indexedDB|caches|require|import|eval|Function|setTimeout|setInterval|setImmediate|postMessage|window|document|process|globalThis|self|localStorage|sessionStorage|navigator|WebAssembly|SharedWorker|Worker)\b/;
 
-const MAX_PARAM_DEFS = 8;
-const MAX_OUTPUT_SERIES = 8;
+const MAX_PARAM_DEFS = 20;
+const MAX_OUTPUT_SERIES = 12;
 const MAX_OUTPUT_LEVELS = 10;
+const MAX_OUTPUT_MARKERS = 200;
+const MAX_OUTPUT_FILLS = 8;
+const MAX_OUTPUT_BOXES = 64;
+const MARKER_SHAPES: ReadonlyArray<IndicatorMarkerShape> = ['arrowUp', 'arrowDown', 'labelUp', 'labelDown', 'diamond', 'circle', 'square'];
 const PARAM_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,30}$/;
 const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)|[a-zA-Z]{3,20})$/;
 
@@ -970,6 +1131,115 @@ export function validateIndicatorOutput(raw: unknown, bars: readonly IndicatorBa
   const output: IndicatorOutput = { pane, series };
   if (levels.length > 0) {
     output.levels = levels;
+  }
+  const barTimes = new Set<number>(bars.map((bar) => bar.time));
+  const markers: IndicatorMarker[] = [];
+  if (Array.isArray(obj.markers)) {
+    // 倒序遍历，超出上限时保留最后（最新）的 MAX_OUTPUT_MARKERS 个。
+    for (let i = obj.markers.length - 1; i >= 0 && markers.length < MAX_OUTPUT_MARKERS; i -= 1) {
+      const item = obj.markers[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const mr = item as Record<string, unknown>;
+      if (!finite(mr.time) || !barTimes.has(mr.time)) {
+        continue;
+      }
+      const position = mr.position === 'below' || mr.position === 'at' ? mr.position : 'above';
+      if (position === 'at' && !finite(mr.price)) {
+        continue;
+      }
+      const shape = MARKER_SHAPES.includes(mr.shape as IndicatorMarkerShape)
+        ? (mr.shape as IndicatorMarkerShape)
+        : 'circle';
+      const marker: IndicatorMarker = { time: mr.time, position, shape };
+      if (position === 'at') {
+        marker.price = mr.price as number;
+      }
+      if (typeof mr.color === 'string' && COLOR_RE.test(mr.color)) {
+        marker.color = mr.color;
+      }
+      if (typeof mr.text === 'string' && mr.text.trim()) {
+        marker.text = mr.text.trim().slice(0, 8);
+      }
+      if (typeof mr.textColor === 'string' && COLOR_RE.test(mr.textColor)) {
+        marker.textColor = mr.textColor;
+      }
+      markers.push(marker);
+    }
+    markers.reverse();
+  }
+  if (markers.length > 0) {
+    output.markers = markers;
+  }
+  const fills: IndicatorFill[] = [];
+  if (Array.isArray(obj.fills)) {
+    // 倒序遍历，超出上限时保留最后（最新的）MAX_OUTPUT_FILLS 个。
+    for (let i = obj.fills.length - 1; i >= 0 && fills.length < MAX_OUTPUT_FILLS; i -= 1) {
+      const item = obj.fills[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const fr = item as Record<string, unknown>;
+      const a = typeof fr.a === 'string' ? fr.a.trim() : '';
+      const b = typeof fr.b === 'string' ? fr.b.trim() : '';
+      if (!usedIds.has(a) || !usedIds.has(b) || a === b) {
+        continue;
+      }
+      const fill: IndicatorFill = { a, b };
+      if (typeof fr.color === 'string' && COLOR_RE.test(fr.color)) {
+        fill.color = fr.color;
+      }
+      // colors 必须和 bars 等长，否则忽略它，退回单色 fill.color。
+      if (Array.isArray(fr.colors) && fr.colors.length === bars.length) {
+        const colors: Array<string | null> = [];
+        for (const item of fr.colors) {
+          colors.push(typeof item === 'string' && COLOR_RE.test(item) ? item : null);
+        }
+        if (colors.some((c) => c !== null)) {
+          fill.colors = colors;
+        }
+      }
+      fills.push(fill);
+    }
+    fills.reverse();
+  }
+  if (fills.length > 0) {
+    output.fills = fills;
+  }
+  const boxes: IndicatorBox[] = [];
+  if (Array.isArray(obj.boxes)) {
+    // 倒序遍历，超出上限时保留最后（最新）的 MAX_OUTPUT_BOXES 个。
+    for (let i = obj.boxes.length - 1; i >= 0 && boxes.length < MAX_OUTPUT_BOXES; i -= 1) {
+      const item = obj.boxes[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        continue;
+      }
+      const br = item as Record<string, unknown>;
+      if (!finite(br.left) || !finite(br.right) || !barTimes.has(br.left) || !barTimes.has(br.right)) {
+        continue;
+      }
+      if (!finite(br.top) || !finite(br.bottom)) {
+        continue;
+      }
+      const box: IndicatorBox = {
+        left: Math.min(br.left, br.right),
+        right: Math.max(br.left, br.right),
+        top: Math.max(br.top, br.bottom),
+        bottom: Math.min(br.top, br.bottom),
+      };
+      if (typeof br.color === 'string' && COLOR_RE.test(br.color)) {
+        box.color = br.color;
+      }
+      if (typeof br.borderColor === 'string' && COLOR_RE.test(br.borderColor)) {
+        box.borderColor = br.borderColor;
+      }
+      boxes.push(box);
+    }
+    boxes.reverse();
+  }
+  if (boxes.length > 0) {
+    output.boxes = boxes;
   }
   return { ok: true, output };
 }

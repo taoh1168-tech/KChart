@@ -2,13 +2,20 @@ import { HistogramSeries, LineSeries, LineStyle } from 'lightweight-charts';
 import type {
   AutoscaleInfo,
   IChartApi,
+  IPrimitivePaneRenderer,
+  IPrimitivePaneView,
   ISeriesApi,
+  ISeriesPrimitive,
   LineData,
+  PrimitivePaneViewZOrder,
+  SeriesAttachedParameter,
   SeriesType,
+  Time,
   UTCTimestamp,
+  WhitespaceData,
 } from 'lightweight-charts';
 import { computeIndicator, resolveParams } from './indicators';
-import type { IndicatorConfig, IndicatorOutput, IndicatorSeriesDecl } from './indicators';
+import type { IndicatorBox, IndicatorConfig, IndicatorMarker, IndicatorOutput, IndicatorSeriesDecl } from './indicators';
 import { runCustomIndicator } from './indicator-sandbox';
 import type { IndicatorSource } from './custom-indicators';
 
@@ -36,16 +43,348 @@ interface Slot {
   paneIndex: number;
   series: AppliedSeries[];
   custom?: CustomState;
+  /** 填色、箱体、信号标记的绘制层，挂在第一条线上。 */
+  overlay?: { primitive: OverlayPrimitive; series: AnySeries };
+}
+
+type DrawTarget = Parameters<IPrimitivePaneRenderer['draw']>[0];
+
+interface OverlayFill {
+  a: Array<number | null>;
+  b: Array<number | null>;
+  color: string;
+  /** 逐根 K 线的填色，优先于 color。 */
+  colors?: Array<string | null>;
+}
+
+interface OverlayData {
+  /** 每根 K 线的时间，和 fills 的数组下标一致。 */
+  times: number[];
+  /** 每根 K 线的最高最低价，给 above/below 标记定位；没有就为 null。 */
+  bars: Array<{ high: number; low: number } | null>;
+  fills: OverlayFill[];
+  boxes: IndicatorBox[];
+  markers: IndicatorMarker[];
+}
+
+const EMPTY_OVERLAY: OverlayData = { times: [], bars: [], fills: [], boxes: [], markers: [] };
+
+/**
+ * 指标的自定义绘制层：在两条线之间填色（fill）、画矩形箱体（box）、画箭头和文字标记（plotshape/plotchar/label）。
+ * 时间到下标的索引表在数据变化时只建一次；时间到坐标只在绘制时按可见范围换算，跟随缩放和滚动。
+ */
+class OverlayPrimitive implements ISeriesPrimitive<Time> {
+  private chart: IChartApi | null = null;
+  private series: ISeriesApi<SeriesType> | null = null;
+  private requestUpdate: (() => void) | null = null;
+  private data: OverlayData = EMPTY_OVERLAY;
+  /** 时间 → 下标；只在 setData 时重建。 */
+  private indexByTime = new Map<number, number>();
+  private readonly views: readonly IPrimitivePaneView[];
+
+  constructor() {
+    const self = this;
+    this.views = [
+      {
+        zOrder: (): PrimitivePaneViewZOrder => 'bottom',
+        renderer: (): IPrimitivePaneRenderer => ({ draw: (target) => self.draw(target, 'bottom') }),
+      },
+      {
+        zOrder: (): PrimitivePaneViewZOrder => 'top',
+        renderer: (): IPrimitivePaneRenderer => ({ draw: (target) => self.draw(target, 'top') }),
+      },
+    ];
+  }
+
+  attached(param: SeriesAttachedParameter<Time>): void {
+    this.chart = param.chart as IChartApi;
+    this.series = param.series as ISeriesApi<SeriesType>;
+    this.requestUpdate = param.requestUpdate;
+  }
+
+  detached(): void {
+    this.chart = null;
+    this.series = null;
+    this.requestUpdate = null;
+  }
+
+  updateAllViews(): void {
+    // 每次绘制都按当前时间轴和价格轴换算坐标，不需要缓存。
+  }
+
+  paneViews(): readonly IPrimitivePaneView[] {
+    return this.views;
+  }
+
+  setData(data: OverlayData): void {
+    this.data = data;
+    this.indexByTime = new Map<number, number>();
+    for (let i = 0; i < data.times.length; i += 1) {
+      this.indexByTime.set(data.times[i] as number, i);
+    }
+    this.requestUpdate?.();
+  }
+
+  private draw(target: DrawTarget, layer: 'bottom' | 'top'): void {
+    const chart = this.chart;
+    const series = this.series;
+    const data = this.data;
+    if (!chart || !series) {
+      return;
+    }
+    const timeScale = chart.timeScale();
+    const yOf = (price: number): number | null => {
+      const y = series.priceToCoordinate(price);
+      return y === null ? null : (y as number);
+    };
+    // 只在需要时换算：可见的 K 线和当前绘制的箱体、标记才会调到 timeToCoordinate。
+    const coords = new Map<number, number | null>();
+    const xAt = (index: number): number | null => {
+      if (index < 0 || index >= data.times.length) {
+        return null;
+      }
+      const cached = coords.get(index);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const raw = timeScale.timeToCoordinate(data.times[index] as UTCTimestamp);
+      const x = raw === null || raw === undefined ? null : (raw as number);
+      coords.set(index, x);
+      return x;
+    };
+    /** 某根 K 线左右半格的宽度，用来把箱体的左右边界从中心线扩到整根柱。 */
+    const halfWidth = (index: number): number => {
+      const x = xAt(index);
+      if (x === null) {
+        return 0;
+      }
+      const next = xAt(index + 1);
+      if (next !== null && next !== x) {
+        return Math.abs(next - x) / 2;
+      }
+      const prev = xAt(index - 1);
+      if (prev !== null && prev !== x) {
+        return Math.abs(x - prev) / 2;
+      }
+      return 0;
+    };
+    const visible = timeScale.getVisibleLogicalRange();
+    const from = visible ? Math.max(0, Math.floor(visible.from) - 1) : 0;
+    const to = visible ? Math.min(data.times.length - 1, Math.ceil(visible.to) + 1) : data.times.length - 1;
+    const indexByTime = this.indexByTime;
+
+    target.useMediaCoordinateSpace(({ context: ctx }) => {
+      if (layer === 'bottom') {
+        this.drawFills(ctx, data, xAt, from, to, yOf);
+        this.drawBoxes(ctx, data, indexByTime, xAt, halfWidth, yOf, from, to);
+      } else {
+        this.drawMarkers(ctx, data, indexByTime, xAt, yOf, from, to);
+      }
+    });
+  }
+
+  private drawFills(
+    ctx: CanvasRenderingContext2D,
+    data: OverlayData,
+    xAt: (index: number) => number | null,
+    from: number,
+    to: number,
+    yOf: (price: number) => number | null,
+  ): void {
+    for (const fill of data.fills) {
+      for (let i = from; i < to; i += 1) {
+        const a0 = fill.a[i];
+        const b0 = fill.b[i];
+        const a1 = fill.a[i + 1];
+        const b1 = fill.b[i + 1];
+        if (a0 === null || a0 === undefined || b0 === null || b0 === undefined || a1 === null || a1 === undefined || b1 === null || b1 === undefined) {
+          continue;
+        }
+        const x0 = xAt(i);
+        const x1 = xAt(i + 1);
+        if (x0 === null || x1 === null) {
+          continue;
+        }
+        const ya0 = yOf(a0);
+        const yb0 = yOf(b0);
+        const ya1 = yOf(a1);
+        const yb1 = yOf(b1);
+        if (ya0 === null || yb0 === null || ya1 === null || yb1 === null) {
+          continue;
+        }
+        // 逐根颜色缺失时退回单色 fill.color。
+        const segmentColor = fill.colors ? fill.colors[i] ?? fill.colors[i + 1] ?? fill.color : fill.color;
+        ctx.fillStyle = segmentColor;
+        ctx.beginPath();
+        ctx.moveTo(x0, ya0);
+        ctx.lineTo(x1, ya1);
+        ctx.lineTo(x1, yb1);
+        ctx.lineTo(x0, yb0);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  private drawBoxes(
+    ctx: CanvasRenderingContext2D,
+    data: OverlayData,
+    indexByTime: Map<number, number>,
+    xAt: (index: number) => number | null,
+    halfWidth: (index: number) => number,
+    yOf: (price: number) => number | null,
+    from: number,
+    to: number,
+  ): void {
+    for (const box of data.boxes) {
+      const li = indexByTime.get(box.left);
+      const ri = indexByTime.get(box.right);
+      if (li === undefined || ri === undefined || ri < from || li > to) {
+        continue;
+      }
+      const xl = xAt(li);
+      const xr = xAt(ri);
+      const yt = yOf(box.top);
+      const yb = yOf(box.bottom);
+      if (xl === null || xr === null || yt === null || yb === null) {
+        continue;
+      }
+      const x0 = xl - halfWidth(li);
+      const x1 = xr + halfWidth(ri);
+      const y0 = Math.min(yt, yb);
+      const y1 = Math.max(yt, yb);
+      if (box.color) {
+        ctx.fillStyle = box.color;
+        ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      }
+      if (box.borderColor) {
+        ctx.strokeStyle = box.borderColor;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      }
+    }
+  }
+
+  private drawMarkers(
+    ctx: CanvasRenderingContext2D,
+    data: OverlayData,
+    indexByTime: Map<number, number>,
+    xAt: (index: number) => number | null,
+    yOf: (price: number) => number | null,
+    from: number,
+    to: number,
+  ): void {
+    const R = 5;
+    /** 箭头和菱形比圆点、方块小一号。 */
+    const RS = 4;
+    const GAP = 10;
+    for (const marker of data.markers) {
+      const index = indexByTime.get(marker.time);
+      if (index === undefined || index < from || index > to) {
+        continue;
+      }
+      const x = xAt(index);
+      if (x === null) {
+        continue;
+      }
+      let y: number | null = null;
+      if (marker.position === 'at') {
+        if (marker.price !== undefined) {
+          y = yOf(marker.price);
+        }
+      } else {
+        const bar = data.bars[index];
+        if (bar) {
+          const edge = yOf(marker.position === 'above' ? bar.high : bar.low);
+          if (edge !== null) {
+            y = marker.position === 'above' ? edge - GAP : edge + GAP;
+          }
+        }
+      }
+      if (y === null) {
+        continue;
+      }
+      if (marker.shape === 'labelUp' || marker.shape === 'labelDown') {
+        this.drawLabelMarker(ctx, marker, x, y);
+        continue;
+      }
+      ctx.fillStyle = marker.color ?? '#4c8dff';
+      ctx.beginPath();
+      if (marker.shape === 'arrowUp') {
+        ctx.moveTo(x, y - RS - 2);
+        ctx.lineTo(x - RS - 1, y + RS - 1);
+        ctx.lineTo(x + RS + 1, y + RS - 1);
+      } else if (marker.shape === 'arrowDown') {
+        ctx.moveTo(x, y + RS + 2);
+        ctx.lineTo(x - RS - 1, y - RS + 1);
+        ctx.lineTo(x + RS + 1, y - RS + 1);
+      } else if (marker.shape === 'diamond') {
+        ctx.moveTo(x, y - RS - 1);
+        ctx.lineTo(x + RS + 1, y);
+        ctx.lineTo(x, y + RS + 1);
+        ctx.lineTo(x - RS - 1, y);
+      } else if (marker.shape === 'square') {
+        ctx.rect(x - R, y - R, R * 2, R * 2);
+      } else {
+        ctx.arc(x, y, R, 0, Math.PI * 2);
+      }
+      ctx.closePath();
+      ctx.fill();
+      if (marker.text) {
+        ctx.font = '11px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillStyle = marker.textColor ?? marker.color ?? '#d5deee';
+        const ty = marker.position === 'below' ? y + R + 18 : y - R - 4;
+        ctx.fillText(marker.text, x, ty);
+      }
+    }
+  }
+
+  /** 画 TradingView 风格的标签（shape.labelup / labeldown）：圆角小标签加一个尖角，文字写在标签里面。 */
+  private drawLabelMarker(ctx: CanvasRenderingContext2D, marker: IndicatorMarker, x: number, y: number): void {
+    const up = marker.shape === 'labelUp';
+    const text = marker.text || (up ? '▲' : '▼');
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const bw = Math.max(11, Math.ceil(ctx.measureText(text).width) + 8);
+    const bh = 14;
+    const tip = 4;
+    const total = bh + tip;
+    const left = x - bw / 2;
+    const boxTop = up ? y - total / 2 + tip : y - total / 2;
+    const boxBottom = boxTop + bh;
+    ctx.fillStyle = marker.color ?? '#4c8dff';
+    ctx.beginPath();
+    ctx.roundRect(left, boxTop, bw, bh, 3);
+    ctx.fill();
+    ctx.beginPath();
+    if (up) {
+      ctx.moveTo(x, y - total / 2);
+      ctx.lineTo(x - 4, boxTop + 1);
+      ctx.lineTo(x + 4, boxTop + 1);
+    } else {
+      ctx.moveTo(x, y + total / 2);
+      ctx.lineTo(x - 4, boxBottom - 1);
+      ctx.lineTo(x + 4, boxBottom - 1);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = marker.textColor ?? '#ffffff';
+    ctx.fillText(text, x, boxTop + bh / 2 + 0.5);
+  }
 }
 
 /** 数据变化时自定义指标合并计算的间隔，避免每个实时 tick 都起线程。 */
 const CUSTOM_COALESCE_MS = 80;
 
-/** 把输出声明里的点转成图表库的数据，跳过预热期的空值。 */
-function plotData(decl: IndicatorSeriesDecl): LineData<UTCTimestamp>[] {
-  const out: LineData<UTCTimestamp>[] = [];
+/** 把输出声明里的点转成图表库的数据；空值写成只有时间的空点，让线在 na 处断开（Pine 的 style_linebr）。 */
+function plotData(decl: IndicatorSeriesDecl): (LineData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] {
+  const out: (LineData<UTCTimestamp> | WhitespaceData<UTCTimestamp>)[] = [];
   for (const point of decl.data) {
     if (point.value === null || !Number.isFinite(point.value)) {
+      out.push({ time: point.time as UTCTimestamp });
       continue;
     }
     const item: LineData<UTCTimestamp> = { time: point.time as UTCTimestamp, value: point.value };
@@ -253,9 +592,11 @@ export class PaneIndicatorView {
       for (let i = 0; i < output.series.length; i += 1) {
         (existing[i].series as ISeriesApi<'Line'>).setData(plotData(output.series[i]));
       }
+      this.applyOverlay(slot, output);
       this.applySubScale(slot, output.series.some((decl) => decl.range !== undefined));
       return;
     }
+    this.detachOverlay(slot);
     for (const item of existing) {
       try {
         this.chart.removeSeries(item.series);
@@ -286,7 +627,64 @@ export class PaneIndicatorView {
       }
     }
     slot.series = created;
+    this.applyOverlay(slot, output);
     this.applySubScale(slot, output.series.some((decl) => decl.range !== undefined));
+  }
+
+  /** 把填色、箱体、信号标记重新挂到第一条线上；没有这些内容时只拆掉旧的绘制层。 */
+  private applyOverlay(slot: Slot, output: IndicatorOutput): void {
+    this.detachOverlay(slot);
+    const markers = output.markers ?? [];
+    const boxes = output.boxes ?? [];
+    const fillDecls = (output.fills ?? [])
+      .map((fill) => {
+        const a = output.series.find((s) => s.id === fill.a);
+        const b = output.series.find((s) => s.id === fill.b);
+        if (!a || !b) {
+          return null;
+        }
+        const mapped: OverlayFill = {
+          a: a.data.map((p) => p.value),
+          b: b.data.map((p) => p.value),
+          color: fill.color ?? 'rgba(76, 141, 255, 0.15)',
+        };
+        if (fill.colors) {
+          mapped.colors = a.data.map((p, i) => fill.colors?.[i] ?? null);
+        }
+        return mapped;
+      })
+      .filter((item): item is OverlayFill => item !== null);
+    const anchor = slot.series[0];
+    if (!anchor || (markers.length === 0 && boxes.length === 0 && fillDecls.length === 0)) {
+      return;
+    }
+    const times = output.series[0]?.data.map((p) => p.time) ?? [];
+    const barByTime = new Map<number, { high: number; low: number }>();
+    for (const bar of this.lastBars) {
+      barByTime.set(bar.time, { high: bar.high, low: bar.low });
+    }
+    const primitive = new OverlayPrimitive();
+    slot.overlay = { primitive, series: anchor.series };
+    anchor.series.attachPrimitive(primitive);
+    primitive.setData({
+      times,
+      bars: times.map((t) => barByTime.get(t) ?? null),
+      fills: fillDecls,
+      boxes,
+      markers,
+    });
+  }
+
+  private detachOverlay(slot: Slot): void {
+    if (!slot.overlay) {
+      return;
+    }
+    try {
+      slot.overlay.series.detachPrimitive(slot.overlay.primitive);
+    } catch {
+      // 系列已经不在了。
+    }
+    slot.overlay = undefined;
   }
 
   private scheduleCustom(delay: number): void {
@@ -354,6 +752,7 @@ export class PaneIndicatorView {
   private removeAll(): void {
     this.clearTimer();
     for (const slot of this.slots) {
+      this.detachOverlay(slot);
       for (const item of slot.series) {
         try {
           this.chart.removeSeries(item.series);

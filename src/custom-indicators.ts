@@ -51,6 +51,18 @@ function textHash(text: string): string {
 }
 
 /** 代码或参数变化后版本会变，指标图层据此决定是否重建。 */
+/** 从生成代码的注释里取出 AI 标记的“已跳过”说明。 */
+export function skippedNotes(code: string): string[] {
+  const out: string[] = [];
+  for (const line of code.split(/\r?\n/)) {
+    const m = line.match(/^\s*\/\/\s*已跳过\s*[:：]\s*(.+)$/);
+    if (m && m[1].trim()) {
+      out.push(m[1].trim());
+    }
+  }
+  return out;
+}
+
 export function customRev(item: CustomIndicator): string {
   const paramText = item.params.map((p) => `${p.key}:${p.min}:${p.max}:${p.step}:${p.default}`).join(',');
   return `${item.code.length}-${textHash(item.code)}-${textHash(paramText)}`;

@@ -13,6 +13,7 @@ import {
   loadCustomIndicators,
   newCustomId,
   saveCustomIndicators,
+  skippedNotes,
 } from './custom-indicators';
 import type { CustomIndicator } from './custom-indicators';
 import { openAiTranslateDialog, openIndicatorSourceDialog } from './ai-dialog';
@@ -866,6 +867,13 @@ function createIndicatorRow(meta: IndicatorMeta): HTMLDivElement {
   row.append(paramsBox);
 
   if (meta.custom) {
+    const notes = skippedNotes(meta.custom.code);
+    if (notes.length > 0) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'pane-ind-note';
+      noteEl.textContent = `AI 已跳过：${notes.join('；')}`;
+      row.append(noteEl);
+    }
     const errorEl = document.createElement('div');
     errorEl.className = 'pane-ind-error';
     errorEl.hidden = true;

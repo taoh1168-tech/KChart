@@ -3,6 +3,7 @@
  * 再用沙箱试算生成的代码；通过校验后把结果交回调用方保存。
  */
 import type { IndicatorOutput, IndicatorParam } from './indicators';
+import { skippedNotes } from './custom-indicators';
 import { runCustomIndicator } from './indicator-sandbox';
 
 export interface AiDialogResult {
@@ -277,7 +278,8 @@ export function openIndicatorSourceDialog(item: IndicatorSourceInfo): void {
   if (item.model) {
     meta.unshift(`模型：${item.model}`);
   }
-  desc.textContent = `${meta.join(' · ')}。内容只读，保存在本机。`;
+  const skipped = skippedNotes(item.code);
+  desc.textContent = `${meta.join(' · ')}。内容只读，保存在本机。${skipped.length > 0 ? `已跳过：${skipped.join('；')}。` : ''}`;
 
   const codeBlock = (label: string, text: string, empty: string): HTMLElement => {
     const section = document.createElement('section');

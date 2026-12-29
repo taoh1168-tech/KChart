@@ -1623,6 +1623,14 @@ input {
   word-break: break-word;
 }
 
+.pane-ind-note {
+  margin: 0 9px 6px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 /* AI 翻译对话框 */
 .ai-backdrop {
   position: fixed;

@@ -1381,12 +1381,17 @@ export class DrawingController {
       moved: false,
       stop: () => finish(false),
     };
-    const onMove = (ev: PointerEvent): void => {
+    let lastX = event.clientX;
+    let lastY = event.clientY;
+    // 根据最新的鼠标位置更新预览（拖动事件和边缘自动平移共用）。
+    const update = (clientX: number, clientY: number): void => {
       if (this.drag !== drag) {
         return;
       }
+      lastX = clientX;
+      lastY = clientY;
       const r = container.getBoundingClientRect();
-      const target = this.screenToPoint(pane, ev.clientX - r.left, ev.clientY - r.top);
+      const target = this.screenToPoint(pane, clientX - r.left, clientY - r.top);
       if (!target) {
         return;
       }
@@ -1409,7 +1414,41 @@ export class DrawingController {
       }
       this.lastSig[pane] = '';
     };
+    const onMove = (ev: PointerEvent): void => update(ev.clientX, ev.clientY);
+    // 鼠标靠近绘图区左右边缘时自动平移时间轴；越靠近边缘越快，每帧最多移动 PAN_MAX 像素。
+    const PAN_EDGE = 36;
+    const PAN_MAX = 6;
+    let panFrame = 0;
+    const pan = (): void => {
+      if (this.drag !== drag) {
+        return;
+      }
+      const ts = this.opts.hosts[pane]?.getChart()?.timeScale();
+      const r = container.getBoundingClientRect();
+      const x = lastX - r.left;
+      const y = lastY - r.top;
+      const right = this.plotRight(pane, r.width);
+      if (ts && y >= 0 && y <= r.height) {
+        let px = 0;
+        if (x < PAN_EDGE) {
+          const ratio = Math.min(1, (PAN_EDGE - x) / PAN_EDGE);
+          px = -ratio * ratio * PAN_MAX;
+        } else if (x > right - PAN_EDGE) {
+          const ratio = Math.min(1, (x - (right - PAN_EDGE)) / PAN_EDGE);
+          px = ratio * ratio * PAN_MAX;
+        }
+        const spacing = ts.options().barSpacing;
+        const range = ts.getVisibleLogicalRange();
+        if (px !== 0 && spacing > 0 && range) {
+          const shift = px / spacing;
+          ts.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
+          update(lastX, lastY);
+        }
+      }
+      panFrame = requestAnimationFrame(pan);
+    };
     const finish = (commit: boolean): void => {
+      cancelAnimationFrame(panFrame);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
@@ -1430,6 +1469,7 @@ export class DrawingController {
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    panFrame = requestAnimationFrame(pan);
     this.lastSig[pane] = '';
   }
 
@@ -1699,13 +1739,12 @@ export class DrawingController {
     }
     const ts = chart.timeScale();
     const bars = host.getBars();
-    let time = num(ts.coordinateToTime(x));
-    if (time === null) {
-      const logical = num(ts.coordinateToLogical(x));
-      if (logical !== null) {
-        time = timeFromLogical(bars, logical);
-      }
-    }
+    // 横坐标按小数逻辑位置连续换算成时间，避免按整根 K 线跳变；与 toScreen 互为反算。
+    const origin = num(ts.logicalToCoordinate(0 as Logical));
+    const spacing = ts.options().barSpacing;
+    const logical =
+      origin !== null && spacing > 0 ? (x - origin) / spacing : num(ts.coordinateToLogical(x));
+    const time = logical === null ? null : timeFromLogical(bars, logical);
     const price = num(series.coordinateToPrice(y));
     if (time === null || price === null) {
       return null;

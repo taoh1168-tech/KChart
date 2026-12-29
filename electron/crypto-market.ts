@@ -83,7 +83,11 @@ export class CryptoMarketData {
   private readonly notify: Notify;
 
   private active = false;
+  private windowVisible = true;
+  /** 自选列表（只用于校验代码是否在自选里）。 */
   private symbols: string[] = [];
+  /** 当前图表里可见的代码；只订阅这些代码。 */
+  private visibleSymbols: string[] = [];
   private subscribed = new Set<string>();
 
   private ws: WebSocket | null = null;
@@ -121,8 +125,13 @@ export class CryptoMarketData {
     if (!this.active) {
       return;
     }
+    // 保留当前可见代码重新连接：界面代码列表没变时不会再发一次可见代码。
+    const visible = this.visibleSymbols;
+    const windowVisible = this.windowVisible;
     this.stop();
     this.start();
+    this.windowVisible = windowVisible;
+    this.setVisibleSymbols(visible);
   }
 
   start(): void {
@@ -130,21 +139,17 @@ export class CryptoMarketData {
       return;
     }
     this.active = true;
+    this.windowVisible = true;
     this.reconnectAttempts = 0;
     this.notice = '';
     this.queue = [];
     this.backfilling = false;
+    this.visibleSymbols = [];
     this.subscribed.clear();
     this.clearTimers();
     this.symbols = this.readSymbols();
-
-    if (this.symbols.length === 0) {
-      this.setBase('idle', 'Binance 公开行情已就绪，等待自选代码', '');
-      return;
-    }
-    this.enqueueHistory(this.symbols);
-    this.connect('binance');
-    this.publishStatus();
+    // 不直接订阅自选：等界面报告当前图表里可见的代码（见 setVisibleSymbols）。
+    this.setBase('idle', '等待图表显示代码', '');
   }
 
   stop(): void {
@@ -153,6 +158,7 @@ export class CryptoMarketData {
     }
     this.active = false;
     this.symbols = [];
+    this.visibleSymbols = [];
     this.queue = [];
     this.notice = '';
     this.subscribed.clear();
@@ -161,20 +167,80 @@ export class CryptoMarketData {
     this.setBase('idle', '加密行情已停止', '');
   }
 
-  onSymbolAdded(symbol: string): void {
+  /** 界面报告当前图表里可见的代码；只订阅这些代码。 */
+  setVisibleSymbols(raw: string[]): void {
     if (!this.active) {
       return;
     }
     this.symbols = this.readSymbols();
-    this.enqueueHistory([symbol]);
-    const live = this.streamSymbols();
-    if (this.ws && this.wsKind && live.includes(symbol) && !this.subscribed.has(symbol)) {
-      this.sendSubscribe(this.wsKind, [symbol]);
-      this.subscribed.add(symbol);
-    } else if (!this.ws) {
+    const wanted: string[] = [];
+    for (const item of raw) {
+      const symbol = item.trim().toUpperCase();
+      if (symbol && this.symbols.includes(symbol) && !wanted.includes(symbol)) {
+        wanted.push(symbol);
+      }
+    }
+    this.visibleSymbols = wanted.slice(0, MAX_STREAM_SYMBOLS);
+    this.enqueueHistory(this.visibleSymbols);
+    this.reconcile();
+  }
+
+  /** 窗口最小化或隐藏时停掉订阅和连接，恢复后再订阅。 */
+  setWindowVisible(visible: boolean): void {
+    if (this.windowVisible === visible) {
+      return;
+    }
+    this.windowVisible = visible;
+    this.reconcile();
+  }
+
+  /** 让当前订阅/连接与“窗口可见时的可见代码”保持一致。 */
+  private reconcile(): void {
+    if (!this.active) {
+      return;
+    }
+    const desired = this.streamSymbols();
+    if (desired.length === 0) {
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.reconnectAttempts = 0;
+      if (this.ws) {
+        this.closeSocket();
+      }
+      const text = this.windowVisible ? '等待图表显示代码' : '窗口已隐藏，已暂停实时订阅';
+      this.setBase('idle', text, '');
+      return;
+    }
+    const ws = this.ws;
+    if (ws && ws.readyState === 1) {
+      const removed = [...this.subscribed].filter((item) => !desired.includes(item));
+      const added = desired.filter((item) => !this.subscribed.has(item));
+      if (removed.length > 0) {
+        this.sendUnsubscribe(this.wsKind ?? 'binance', removed);
+        for (const item of removed) {
+          this.subscribed.delete(item);
+        }
+      }
+      if (added.length > 0) {
+        this.sendSubscribe(this.wsKind ?? 'binance', added);
+        for (const item of added) {
+          this.subscribed.add(item);
+        }
+      }
+    } else if (!ws && !this.reconnectTimer) {
       this.connect('binance');
     }
     this.publishStatus();
+  }
+
+  onSymbolAdded(_symbol: string): void {
+    if (!this.active) {
+      return;
+    }
+    this.symbols = this.readSymbols();
+    this.reconcile();
   }
 
   onSymbolRemoved(symbol: string): void {
@@ -182,20 +248,9 @@ export class CryptoMarketData {
       return;
     }
     this.symbols = this.readSymbols();
+    this.visibleSymbols = this.visibleSymbols.filter((item) => item !== symbol);
     this.queue = this.queue.filter((item) => item !== symbol);
-    if (this.ws && this.wsKind && this.subscribed.has(symbol)) {
-      this.sendUnsubscribe(this.wsKind, [symbol]);
-      this.subscribed.delete(symbol);
-      const promoted = this.streamSymbols().filter((item) => !this.subscribed.has(item));
-      if (promoted.length > 0) {
-        this.sendSubscribe(this.wsKind, promoted);
-        for (const item of promoted) {
-          this.subscribed.add(item);
-        }
-        this.enqueueHistory(promoted);
-      }
-    }
-    this.publishStatus();
+    this.reconcile();
   }
 
   /* ---------- 状态 ---------- */
@@ -221,11 +276,6 @@ export class CryptoMarketData {
     if (this.baseHint) {
       hints.push(this.baseHint);
     }
-    if (this.active && this.symbols.length > MAX_STREAM_SYMBOLS) {
-      hints.push(
-        `当前 ${this.symbols.length} 个代码，超过实时上限 ${MAX_STREAM_SYMBOLS} 个：只有按自选顺序排在前 ${MAX_STREAM_SYMBOLS} 的代码接收实时 K 线，其余只回填历史 K 线。删除多余代码后，后面的代码会自动开始实时。`,
-      );
-    }
     if (this.notice) {
       hints.push(this.notice);
     }
@@ -247,8 +297,9 @@ export class CryptoMarketData {
 
   /* ---------- WebSocket ---------- */
 
+  /** 需要实时订阅的代码：窗口可见时只取图表里可见的代码，隐藏时为空。 */
   private streamSymbols(): string[] {
-    return this.symbols.slice(0, MAX_STREAM_SYMBOLS);
+    return this.windowVisible ? this.visibleSymbols : [];
   }
 
   private clearTimers(): void {

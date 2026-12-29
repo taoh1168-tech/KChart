@@ -105,6 +105,14 @@ function registerIpc(): void {
       return next;
     }),
   );
+  ipcMain.handle('kchart:set-visible-symbols', (_event, symbols: unknown) => {
+    const list = Array.isArray(symbols)
+      ? symbols.filter((item): item is string => typeof item === 'string').slice(0, 30)
+      : [];
+    if (getStore().state().activeMarket === 'crypto') {
+      cryptoMarket?.setVisibleSymbols(list);
+    }
+  });
   ipcMain.handle('kchart:provider-reconnect', () =>
     toResult(() => {
       const current = getStore().state();
@@ -176,6 +184,12 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
       backgroundThrottling: false,
     },
   });
+
+  // 窗口最小化或隐藏时停掉加密实时订阅，恢复后再订阅。
+  win.on('minimize', () => cryptoMarket?.setWindowVisible(false));
+  win.on('hide', () => cryptoMarket?.setWindowVisible(false));
+  win.on('restore', () => cryptoMarket?.setWindowVisible(true));
+  win.on('show', () => cryptoMarket?.setWindowVisible(true));
 
   const devUrl = process.env.KCHART_DEV_SERVER_URL;
   if (devUrl) {

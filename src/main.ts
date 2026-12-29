@@ -1783,6 +1783,30 @@ function render(): void {
   syncLayoutUi();
   syncRailUi();
   syncIndicatorUi();
+  syncVisibleSymbols();
+}
+
+let lastVisibleKey = '';
+
+/** 把当前图表里可见的加密代码告诉主进程，主进程只订阅这些代码。 */
+function syncVisibleSymbols(): void {
+  const market = state?.activeMarket ?? '';
+  const symbols: string[] = [];
+  if (market === 'crypto') {
+    const count = layoutDef().count;
+    for (let i = 0; i < count; i += 1) {
+      const symbol = panes[i]?.symbol;
+      if (symbol && !symbols.includes(symbol)) {
+        symbols.push(symbol);
+      }
+    }
+  }
+  const key = `${market}|${symbols.join(',')}`;
+  if (key === lastVisibleKey) {
+    return;
+  }
+  lastVisibleKey = key;
+  void window.kchart.setVisibleSymbols(symbols);
 }
 
 function selectPane(index: number): void {

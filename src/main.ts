@@ -1403,18 +1403,44 @@ function sourceBadge(source: string): SourceBadge {
         text: 'Massive · 全市场收盘',
         title: '来源：Massive Basic / 全市场 SIP 1 分钟 K 线（美东 20:15 后的收盘回补数据）',
       };
+    case 'binance_ws':
+      return {
+        cls: 'is-live',
+        text: 'Binance · 现货实时',
+        title: '来源：Binance 公开 WebSocket / 现货 1 分钟 K 线',
+      };
+    case 'binance_rest':
+      return {
+        cls: 'is-massive',
+        text: 'Binance · 历史',
+        title: '来源：Binance 公开 REST / 现货 1 分钟历史 K 线',
+      };
+    case 'bybit_ws':
+      return {
+        cls: 'is-tiingo',
+        text: 'Bybit · 备份实时',
+        title: '来源：Bybit 公开 WebSocket（Binance 断线时的备份源）/ 现货 1 分钟 K 线',
+      };
+    case 'bybit_rest':
+      return {
+        cls: 'is-delayed',
+        text: 'Bybit · 备份历史',
+        title: '来源：Bybit 公开 REST（Binance 历史获取失败时的备份源）/ 现货 1 分钟 K 线',
+      };
     default:
       return { cls: 'is-delayed', text: source, title: `来源：${source}` };
   }
 }
 
 function renderProviderBanner(market: string, provider: ProviderStatus): void {
+  const failing =
+    provider.state === 'error' ||
+    provider.state === 'reconnecting' ||
+    provider.state === 'connecting';
   const show =
-    market === 'us' &&
-    (provider.state === 'unconfigured' ||
-      provider.state === 'error' ||
-      provider.state === 'reconnecting' ||
-      provider.hint !== '');
+    market === 'us'
+      ? provider.state === 'unconfigured' || failing || provider.hint !== ''
+      : market === 'crypto' && (failing || provider.hint !== '');
   if (!show) {
     providerBanner.hidden = true;
     return;
@@ -1426,7 +1452,8 @@ function renderProviderBanner(market: string, provider: ProviderStatus): void {
   providerBannerHint.textContent = provider.hint;
   providerBannerHint.hidden = !provider.hint;
   providerBannerRetry.disabled = busy;
-  providerBannerRetry.textContent = busy ? '重连中…' : '重新读取 Key 并重连';
+  const retryLabel = market === 'crypto' ? '重新连接' : '重新读取 Key 并重连';
+  providerBannerRetry.textContent = busy ? '重连中…' : retryLabel;
 }
 
 function renderPanes(): void {
@@ -1739,8 +1766,9 @@ function render(): void {
   );
 
   const provider = currentState.provider;
-  if (currentState.activeMarket === 'us') {
-    providerStatusEl.textContent = `个人自用 · ${provider.text || 'Alpaca 待连接'}`;
+  if (currentState.activeMarket === 'us' || currentState.activeMarket === 'crypto') {
+    const idleText = currentState.activeMarket === 'us' ? 'Alpaca 待连接' : '加密行情待连接';
+    providerStatusEl.textContent = `个人自用 · ${provider.text || idleText}`;
     providerStatusEl.dataset.state = provider.state;
     providerStatusEl.title = provider.hint ? `${provider.text}。${provider.hint}` : provider.text;
   } else {

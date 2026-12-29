@@ -125,7 +125,7 @@ export class MarketStore {
     if (Number(result.changes) === 0) {
       throw new Error(`${this.activeLabel()}自选里没有「${symbol}」。`);
     }
-    if (this.active === 'us') {
+    if (this.active === 'us' || this.active === 'crypto') {
       db.prepare('DELETE FROM bars WHERE symbol = ?').run(symbol);
     }
     return this.state();
@@ -152,12 +152,14 @@ export class MarketStore {
   }
 
   upsertBars(bars: BarInput[]): number {
-    const db = this.requireUsDb();
+    const db = this.requireBarsDb();
     if (bars.length === 0) {
       return 0;
     }
     // 同一分钟只存一个来源。优先级（高到低）：
-    // massive_sip（Massive 收盘全市场） > alpaca_sip（Alpaca 全市场 SIP） > alpaca_iex（IEX 实时）
+    // 加密：binance_ws（Binance 实时） > bybit_ws（Bybit 备份实时） > binance_rest（Binance 历史） > bybit_rest（Bybit 历史）。
+    // 实时流必须高于历史 HTTP 回填，否则备份源实时 K 线会被回填的同一分钟数据挡住。
+    // 美股：massive_sip（Massive 收盘全市场） > alpaca_sip（Alpaca 全市场 SIP） > alpaca_iex（IEX 实时）
     // > tiingo_24x5（Tiingo 24x5 衍生） > tiingo_iex（Tiingo IEX）。
     // 同级覆盖（同一来源刷新）；低优先级不覆盖高优先级。Massive 收盘回补用于校正当天数据，Tiingo 只填空缺。
     const statement = db.prepare(`
@@ -171,6 +173,10 @@ export class MarketStore {
         volume = excluded.volume,
         source = excluded.source
       WHERE (CASE excluded.source
+               WHEN 'binance_ws' THEN 10
+               WHEN 'bybit_ws' THEN 9
+               WHEN 'binance_rest' THEN 8
+               WHEN 'bybit_rest' THEN 7
                WHEN 'massive_sip' THEN 6
                WHEN 'alpaca_sip' THEN 5
                WHEN 'alpaca_iex' THEN 4
@@ -180,6 +186,10 @@ export class MarketStore {
              END)
             >=
             (CASE bars.source
+               WHEN 'binance_ws' THEN 10
+               WHEN 'bybit_ws' THEN 9
+               WHEN 'binance_rest' THEN 8
+               WHEN 'bybit_rest' THEN 7
                WHEN 'massive_sip' THEN 6
                WHEN 'alpaca_sip' THEN 5
                WHEN 'alpaca_iex' THEN 4
@@ -213,8 +223,17 @@ export class MarketStore {
     return changed;
   }
 
+  /** 某代码某周期已存 K 线的数量和最早时间（秒）；没有数据时 firstTs 为 0。 */
+  barStats(symbol: string, timeframe = '1m'): { count: number; firstTs: number } {
+    const db = this.requireBarsDb();
+    const row = db
+      .prepare('SELECT COUNT(*) AS count, MIN(ts) AS first FROM bars WHERE symbol = ? AND timeframe = ?')
+      .get(symbol, timeframe) as unknown as { count?: number; first?: number | null } | undefined;
+    return { count: Number(row?.count ?? 0), firstTs: Number(row?.first ?? 0) };
+  }
+
   getBars(symbol: string, timeframe = '1m', limit = 5000): BarRow[] {
-    const db = this.requireUsDb();
+    const db = this.requireBarsDb();
     const rows = db
       .prepare(
         'SELECT ts, open, high, low, close, volume, source FROM bars WHERE symbol = ? AND timeframe = ? ORDER BY ts DESC LIMIT ?',
@@ -266,7 +285,7 @@ export class MarketStore {
           added_at TEXT NOT NULL
         );
       `);
-      if (market === 'us') {
+      if (market === 'us' || market === 'crypto') {
         db.exec(`
           CREATE TABLE IF NOT EXISTS bars (
             symbol TEXT NOT NULL,
@@ -307,10 +326,10 @@ export class MarketStore {
     return this.db;
   }
 
-  private requireUsDb(): DatabaseSync {
+  private requireBarsDb(): DatabaseSync {
     const db = this.requireDb();
-    if (this.active !== 'us') {
-      throw new Error('只有美股数据库保存 K 线。');
+    if (this.active !== 'us' && this.active !== 'crypto') {
+      throw new Error('只有美股和加密数据库保存 K 线。');
     }
     return db;
   }

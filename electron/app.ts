@@ -4,6 +4,7 @@ import { MarketStore, normalizeSymbol } from './market-store.js';
 import type { BarRow, StoreState } from './market-store.js';
 import { UsMarketData } from './us-market.js';
 import type { ProviderStatus } from './us-market.js';
+import { CryptoMarketData } from './crypto-market.js';
 import { AiTranslator } from './ai.js';
 
 export interface AppState extends StoreState {
@@ -15,6 +16,7 @@ type BarsResult = { ok: true; bars: BarRow[] } | { ok: false; error: string };
 
 let store: MarketStore | null = null;
 let usMarket: UsMarketData | null = null;
+let cryptoMarket: CryptoMarketData | null = null;
 let ai: AiTranslator | null = null;
 let handlersRegistered = false;
 
@@ -31,6 +33,10 @@ function broadcast(channel: string, payload: unknown): void {
 }
 
 function providerStatus(): ProviderStatus {
+  const market = store?.state().activeMarket;
+  if (market === 'crypto') {
+    return cryptoMarket?.status() ?? { state: 'idle', text: '', hint: '', liveSymbols: [], maxLive: 30 };
+  }
   return usMarket?.status() ?? { state: 'idle', text: '', hint: '', liveSymbols: [], maxLive: 30 };
 }
 
@@ -62,8 +68,14 @@ function registerIpc(): void {
       if (before === 'us' && next.activeMarket !== 'us') {
         usMarket?.stop();
       }
+      if (before === 'crypto' && next.activeMarket !== 'crypto') {
+        cryptoMarket?.stop();
+      }
       if (before !== 'us' && next.activeMarket === 'us') {
         usMarket?.start();
+      }
+      if (before !== 'crypto' && next.activeMarket === 'crypto') {
+        cryptoMarket?.start();
       }
       return next;
     }),
@@ -75,6 +87,8 @@ function registerIpc(): void {
       const next = getStore().addSymbol(symbol, data.name);
       if (next.activeMarket === 'us') {
         usMarket?.onSymbolAdded(symbol);
+      } else if (next.activeMarket === 'crypto') {
+        cryptoMarket?.onSymbolAdded(symbol);
       }
       return next;
     });
@@ -85,6 +99,8 @@ function registerIpc(): void {
       const next = getStore().removeSymbol(normalized);
       if (next.activeMarket === 'us') {
         usMarket?.onSymbolRemoved(normalized);
+      } else if (next.activeMarket === 'crypto') {
+        cryptoMarket?.onSymbolRemoved(normalized);
       }
       return next;
     }),
@@ -94,6 +110,8 @@ function registerIpc(): void {
       const current = getStore().state();
       if (current.activeMarket === 'us') {
         usMarket?.reload();
+      } else if (current.activeMarket === 'crypto') {
+        cryptoMarket?.reload();
       }
       return getStore().state();
     }),
@@ -130,9 +148,12 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
     created.init();
     store = created;
     usMarket = new UsMarketData(created, dataDir, broadcast);
+    cryptoMarket = new CryptoMarketData(created, broadcast);
     ai = new AiTranslator(dataDir);
     if (created.state().activeMarket === 'us') {
       usMarket.start();
+    } else if (created.state().activeMarket === 'crypto') {
+      cryptoMarket.start();
     }
   }
   registerIpc();
@@ -168,6 +189,8 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
 export function closeStore(): void {
   usMarket?.stop();
   usMarket = null;
+  cryptoMarket?.stop();
+  cryptoMarket = null;
   if (store) {
     store.close();
     store = null;

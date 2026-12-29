@@ -5,6 +5,7 @@ import type { BarRow, StoreState } from './market-store.js';
 import { UsMarketData } from './us-market.js';
 import type { ProviderStatus } from './us-market.js';
 import { CryptoMarketData } from './crypto-market.js';
+import { CnMarketData } from './cn-market.js';
 import { AiTranslator } from './ai.js';
 
 export interface AppState extends StoreState {
@@ -17,6 +18,7 @@ type BarsResult = { ok: true; bars: BarRow[] } | { ok: false; error: string };
 let store: MarketStore | null = null;
 let usMarket: UsMarketData | null = null;
 let cryptoMarket: CryptoMarketData | null = null;
+let cnMarket: CnMarketData | null = null;
 let ai: AiTranslator | null = null;
 let handlersRegistered = false;
 
@@ -36,6 +38,9 @@ function providerStatus(): ProviderStatus {
   const market = store?.state().activeMarket;
   if (market === 'crypto') {
     return cryptoMarket?.status() ?? { state: 'idle', text: '', hint: '', liveSymbols: [], maxLive: 30 };
+  }
+  if (market === 'cn') {
+    return cnMarket?.status() ?? { state: 'idle', text: '', hint: '', liveSymbols: [], maxLive: 50 };
   }
   return usMarket?.status() ?? { state: 'idle', text: '', hint: '', liveSymbols: [], maxLive: 30 };
 }
@@ -71,11 +76,17 @@ function registerIpc(): void {
       if (before === 'crypto' && next.activeMarket !== 'crypto') {
         cryptoMarket?.stop();
       }
+      if (before === 'cn' && next.activeMarket !== 'cn') {
+        cnMarket?.stop();
+      }
       if (before !== 'us' && next.activeMarket === 'us') {
         usMarket?.start();
       }
       if (before !== 'crypto' && next.activeMarket === 'crypto') {
         cryptoMarket?.start();
+      }
+      if (before !== 'cn' && next.activeMarket === 'cn') {
+        cnMarket?.start();
       }
       return next;
     }),
@@ -89,6 +100,8 @@ function registerIpc(): void {
         usMarket?.onSymbolAdded(symbol);
       } else if (next.activeMarket === 'crypto') {
         cryptoMarket?.onSymbolAdded(symbol);
+      } else if (next.activeMarket === 'cn') {
+        cnMarket?.onSymbolAdded(symbol);
       }
       return next;
     });
@@ -101,16 +114,21 @@ function registerIpc(): void {
         usMarket?.onSymbolRemoved(normalized);
       } else if (next.activeMarket === 'crypto') {
         cryptoMarket?.onSymbolRemoved(normalized);
+      } else if (next.activeMarket === 'cn') {
+        cnMarket?.onSymbolRemoved(normalized);
       }
       return next;
     }),
   );
   ipcMain.handle('kchart:set-visible-symbols', (_event, symbols: unknown) => {
     const list = Array.isArray(symbols)
-      ? symbols.filter((item): item is string => typeof item === 'string').slice(0, 30)
+      ? symbols.filter((item): item is string => typeof item === 'string').slice(0, 50)
       : [];
-    if (getStore().state().activeMarket === 'crypto') {
+    const market = getStore().state().activeMarket;
+    if (market === 'crypto') {
       cryptoMarket?.setVisibleSymbols(list);
+    } else if (market === 'cn') {
+      cnMarket?.setVisibleSymbols(list);
     }
   });
   ipcMain.handle('kchart:provider-reconnect', () =>
@@ -120,6 +138,8 @@ function registerIpc(): void {
         usMarket?.reload();
       } else if (current.activeMarket === 'crypto') {
         cryptoMarket?.reload();
+      } else if (current.activeMarket === 'cn') {
+        cnMarket?.reload();
       }
       return getStore().state();
     }),
@@ -157,11 +177,14 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
     store = created;
     usMarket = new UsMarketData(created, dataDir, broadcast);
     cryptoMarket = new CryptoMarketData(created, broadcast);
+    cnMarket = new CnMarketData(created, broadcast);
     ai = new AiTranslator(dataDir);
     if (created.state().activeMarket === 'us') {
       usMarket.start();
     } else if (created.state().activeMarket === 'crypto') {
       cryptoMarket.start();
+    } else if (created.state().activeMarket === 'cn') {
+      cnMarket.start();
     }
   }
   registerIpc();
@@ -185,11 +208,15 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
     },
   });
 
-  // 窗口最小化或隐藏时停掉加密实时订阅，恢复后再订阅。
-  win.on('minimize', () => cryptoMarket?.setWindowVisible(false));
-  win.on('hide', () => cryptoMarket?.setWindowVisible(false));
-  win.on('restore', () => cryptoMarket?.setWindowVisible(true));
-  win.on('show', () => cryptoMarket?.setWindowVisible(true));
+  // 窗口最小化或隐藏时停掉加密和 A 股实时订阅，恢复后再订阅。
+  const setWindowVisible = (visible: boolean): void => {
+    cryptoMarket?.setWindowVisible(visible);
+    cnMarket?.setWindowVisible(visible);
+  };
+  win.on('minimize', () => setWindowVisible(false));
+  win.on('hide', () => setWindowVisible(false));
+  win.on('restore', () => setWindowVisible(true));
+  win.on('show', () => setWindowVisible(true));
 
   const devUrl = process.env.KCHART_DEV_SERVER_URL;
   if (devUrl) {
@@ -205,6 +232,8 @@ export function closeStore(): void {
   usMarket = null;
   cryptoMarket?.stop();
   cryptoMarket = null;
+  cnMarket?.stop();
+  cnMarket = null;
   if (store) {
     store.close();
     store = null;

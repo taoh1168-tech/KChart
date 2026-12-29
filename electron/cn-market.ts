@@ -1,0 +1,915 @@
+import type { BarInput, MarketStore } from './market-store.js';
+import { MARKET_CHANNELS } from './us-market.js';
+import type { ProviderState, ProviderStatus } from './us-market.js';
+
+type Notify = (channel: string, payload: unknown) => void;
+
+const TENCENT_URL = 'https://qt.gtimg.cn/q=';
+const SINA_URL = 'https://hq.sinajs.cn/list=';
+const EASTMONEY_URL = 'https://push2his.eastmoney.com/api/qt/stock/kline/get';
+// 东财多日分时（1 分钟）：最多返回最近 5 个交易日。
+const EASTMONEY_TRENDS_URL = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get';
+const TRENDS_DAYS = 5;
+// 快照轮询间隔（docs/data-source-plan.md：每 3–5 秒一次批量请求）。
+const POLL_MS = 3000;
+// 快照时间比当前时间早超过这个值就视为休市旧数据，不合成实时 K 线。
+const LIVE_STALE_MS = 5 * 60 * 1000;
+const MAX_POLL_SYMBOLS = 50;
+const SOURCE_TENCENT = 'tencent_snapshot';
+const SOURCE_SINA = 'sina_snapshot';
+const SOURCE_EASTMONEY = 'eastmoney_1m';
+const SOURCE_EASTMONEY_DAILY = 'eastmoney_1d';
+// 6 位代码（600519、399001），或带交易所前缀的指数代码（SH000001、SZ399001）。
+const SYMBOL_PATTERN = /^(SH|SZ|BJ)?\d{6}$/;
+
+interface ParsedBar {
+  ts: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+interface Snapshot {
+  /** 接口返回的中文名称（如「贵州茅台」「上证指数」）。 */
+  name: string;
+  price: number;
+  /** 当日累计成交量，单位：手。 */
+  cumVolume: number;
+  /** 快照时间（秒，UTC）。 */
+  ts: number;
+}
+
+/** 某代码当前分钟的本地聚合状态。 */
+interface LiveBar {
+  ts: number;
+  /** 本分钟开始前的当日累计成交量（手）。 */
+  baseCum: number;
+  /** 本分钟最近一次看到的当日累计成交量（手）。 */
+  lastCum: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function scalePrice(price: number, factor: number): number {
+  const scaled = Math.round(price * factor * 100) / 100;
+  return scaled > 0 ? scaled : 0.01;
+}
+
+function numberField(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+/** 去掉 SH/SZ/BJ 前缀后的 6 位代码。 */
+function rawCode(symbol: string): string {
+  return /^(SH|SZ|BJ)\d{6}$/.test(symbol) ? symbol.slice(2) : symbol;
+}
+
+/** 腾讯/新浪的交易所前缀：带前缀的代码以前缀为准；否则沪市 sh、深市 sz、北交所 bj。 */
+function exchangePrefix(symbol: string): 'sh' | 'sz' | 'bj' {
+  const prefixed = /^(SH|SZ|BJ)\d{6}$/.exec(symbol);
+  if (prefixed) {
+    return prefixed[1].toLowerCase() as 'sh' | 'sz' | 'bj';
+  }
+  const code = rawCode(symbol);
+  if (code.startsWith('92') || code.startsWith('4') || code.startsWith('8')) {
+    return 'bj';
+  }
+  if (code.startsWith('6') || code.startsWith('5') || code.startsWith('9')) {
+    return 'sh';
+  }
+  return 'sz';
+}
+
+/** 腾讯/新浪接口里的代码，例如 sh600519、sh000001、sz399001。 */
+function apiKey(symbol: string): string {
+  return `${exchangePrefix(symbol)}${rawCode(symbol)}`;
+}
+
+/** 东财 secid：沪市 1.，深市和北交所 0.。 */
+function eastmoneySecid(symbol: string): string {
+  return `${exchangePrefix(symbol) === 'sh' ? '1' : '0'}.${rawCode(symbol)}`;
+}
+
+/** 北京时间 YYYY-MM-DD HH:MM 或 YYYYMMDDHHMMSS 转为 UTC 秒。 */
+function beijingTime(date: string, time: string): number | null {
+  const compact = date.includes('-') ? date : `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+  const parts = /^(\d{2}):?(\d{2}):?(\d{2})?$/.exec(time.trim());
+  if (!parts) {
+    return null;
+  }
+  const ms = Date.parse(`${compact}T${parts[1]}:${parts[2]}:${parts[3] ?? '00'}+08:00`);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+}
+
+function parseTencentSnapshot(text: string): Map<string, Snapshot> {
+  const out = new Map<string, Snapshot>();
+  for (const line of text.split(';')) {
+    const match = /v_(\w+)="([^"]*)"/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const fields = match[2].split('~');
+    // 用接口里的完整代码（sh600519 / sh000001 / sz399001）做键，股票的 000001 和上证指数不会混。
+    const key = match[1].toLowerCase();
+    const price = numberField(fields[3]);
+    const cumVolume = numberField(fields[6]);
+    const rawTime = fields[30] ?? '';
+    if (!key || price === null || price <= 0 || cumVolume === null || rawTime.length < 14) {
+      continue;
+    }
+    const ts = beijingTime(rawTime.slice(0, 8), rawTime.slice(8, 14));
+    if (ts === null) {
+      continue;
+    }
+    out.set(key, { name: (fields[1] ?? '').trim(), price, cumVolume, ts });
+  }
+  return out;
+}
+
+/** 只取腾讯快照里的名称，不要求行情价格和时间有效。 */
+function parseTencentNames(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of text.split(';')) {
+    const match = /v_(\w+)="([^"]*)"/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const name = (match[2].split('~')[1] ?? '').trim();
+    if (name) {
+      out.set(match[1].toLowerCase(), name);
+    }
+  }
+  return out;
+}
+
+/** 只取新浪快照里的名称。 */
+function parseSinaNames(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of text.split(';')) {
+    const match = /hq_str_(\w+)="([^"]*)"/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const name = (match[2].split(',')[0] ?? '').trim();
+    if (name) {
+      out.set(match[1].toLowerCase(), name);
+    }
+  }
+  return out;
+}
+
+function parseSinaSnapshot(text: string): Map<string, Snapshot> {
+  const out = new Map<string, Snapshot>();
+  for (const line of text.split(';')) {
+    const match = /hq_str_(\w+)="([^"]*)"/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const fields = match[2].split(',');
+    if (fields.length < 32) {
+      continue;
+    }
+    const key = match[1].toLowerCase();
+    const price = numberField(fields[3]);
+    const volumeShares = numberField(fields[8]);
+    const ts = beijingTime(fields[30], fields[31]);
+    if (!key || price === null || price <= 0 || volumeShares === null || ts === null) {
+      continue;
+    }
+    out.set(key, { name: (fields[0] ?? '').trim(), price, cumVolume: volumeShares / 100, ts });
+  }
+  return out;
+}
+
+/**
+ * A 股行情：腾讯 qt.gtimg.cn 快照每 3 秒轮询当前图表可见的代码，本地合成 1 分钟 K 线；
+ * 腾讯失败时用新浪快照备份。历史 1 分钟 K 线用东财 push2his 回填，数据持久化在 cn.db。
+ */
+export class CnMarketData {
+  private readonly store: MarketStore;
+  private readonly notify: Notify;
+
+  private active = false;
+  private windowVisible = true;
+  private symbols: string[] = [];
+  private visibleSymbols: string[] = [];
+  private live = new Map<string, LiveBar>();
+
+  private pollTimer: NodeJS.Timeout | null = null;
+  private polling = false;
+  private notice = '';
+
+  private queue: string[] = [];
+  private historyBusy = false;
+  private namesBusy = false;
+  private namesQueued = false;
+
+  private base: ProviderState = 'idle';
+  private baseText = 'A 股行情待连接';
+  private baseHint = '';
+  private statusValue: ProviderStatus = {
+    state: 'idle',
+    text: 'A 股行情待连接',
+    hint: '',
+    liveSymbols: [],
+    maxLive: MAX_POLL_SYMBOLS,
+  };
+  private statusKey = '';
+
+  constructor(store: MarketStore, notify: Notify) {
+    this.store = store;
+    this.notify = notify;
+  }
+
+  status(): ProviderStatus {
+    return this.statusValue;
+  }
+
+  reload(): void {
+    if (!this.active) {
+      return;
+    }
+    // 保留当前可见代码重新连接：界面代码列表没变时不会再发一次可见代码。
+    const visible = this.visibleSymbols;
+    const windowVisible = this.windowVisible;
+    this.stop();
+    this.start();
+    this.windowVisible = windowVisible;
+    this.setVisibleSymbols(visible);
+  }
+
+  start(): void {
+    if (this.active) {
+      return;
+    }
+    this.active = true;
+    this.windowVisible = true;
+    this.notice = '';
+    this.visibleSymbols = [];
+    this.live.clear();
+    this.queue = [];
+    this.historyBusy = false;
+    this.stopPolling();
+    this.symbols = this.readSymbols();
+    // 不直接轮询自选：等界面报告当前图表里可见的代码（见 setVisibleSymbols）。
+    this.setBase('idle', '等待图表显示代码', '');
+    void this.refreshNames();
+  }
+
+  stop(): void {
+    if (!this.active) {
+      return;
+    }
+    this.active = false;
+    this.symbols = [];
+    this.visibleSymbols = [];
+    this.live.clear();
+    this.queue = [];
+    this.notice = '';
+    this.stopPolling();
+    this.setBase('idle', 'A 股行情已停止', '');
+  }
+
+  /** 界面报告当前图表里可见的代码；只轮询和订阅这些代码。 */
+  setVisibleSymbols(raw: string[]): void {
+    if (!this.active) {
+      return;
+    }
+    this.symbols = this.readSymbols();
+    const wanted: string[] = [];
+    for (const item of raw) {
+      const symbol = item.trim().toUpperCase();
+      if (!SYMBOL_PATTERN.test(symbol) || !this.symbols.includes(symbol) || wanted.includes(symbol)) {
+        continue;
+      }
+      wanted.push(symbol);
+    }
+    this.visibleSymbols = wanted.slice(0, MAX_POLL_SYMBOLS);
+    for (const symbol of this.live.keys()) {
+      if (!this.visibleSymbols.includes(symbol)) {
+        this.live.delete(symbol);
+      }
+    }
+    this.enqueueHistory(this.visibleSymbols);
+    this.reconcile();
+  }
+
+  /** 窗口最小化或隐藏时停止轮询，恢复后再开始。 */
+  setWindowVisible(visible: boolean): void {
+    if (this.windowVisible === visible) {
+      return;
+    }
+    this.windowVisible = visible;
+    this.reconcile();
+  }
+
+  onSymbolAdded(_symbol: string): void {
+    if (!this.active) {
+      return;
+    }
+    this.symbols = this.readSymbols();
+    this.reconcile();
+    void this.refreshNames();
+  }
+
+  onSymbolRemoved(symbol: string): void {
+    if (!this.active) {
+      return;
+    }
+    this.symbols = this.readSymbols();
+    this.visibleSymbols = this.visibleSymbols.filter((item) => item !== symbol);
+    this.queue = this.queue.filter((item) => item !== symbol);
+    this.live.delete(symbol);
+    this.reconcile();
+  }
+
+  private reconcile(): void {
+    if (!this.active) {
+      return;
+    }
+    if (this.streamSymbols().length === 0) {
+      this.stopPolling();
+      const text = this.windowVisible ? '等待图表显示代码' : '窗口已隐藏，已暂停行情轮询';
+      this.setBase('idle', text, '');
+      return;
+    }
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => {
+        void this.poll();
+      }, POLL_MS);
+      void this.poll();
+    }
+    this.publishStatus();
+  }
+
+  private streamSymbols(): string[] {
+    return this.windowVisible ? this.visibleSymbols : [];
+  }
+
+  private stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  /* ---------- 状态 ---------- */
+
+  private setBase(state: ProviderState, text: string, hint: string): void {
+    this.base = state;
+    this.baseText = text;
+    this.baseHint = hint;
+    this.publishStatus();
+  }
+
+  private setNotice(notice: string): void {
+    if (this.notice === notice) {
+      return;
+    }
+    this.notice = notice;
+    this.publishStatus();
+  }
+
+  private publishStatus(): void {
+    const live = this.active ? this.streamSymbols() : [];
+    const hints: string[] = [];
+    if (this.baseHint) {
+      hints.push(this.baseHint);
+    }
+    if (this.notice) {
+      hints.push(this.notice);
+    }
+    const next: ProviderStatus = {
+      state: this.base,
+      text: this.baseText,
+      hint: hints.join(' '),
+      liveSymbols: live,
+      maxLive: MAX_POLL_SYMBOLS,
+    };
+    const key = `${next.state}|${next.text}|${next.hint}|${next.liveSymbols.join(',')}`;
+    if (key === this.statusKey) {
+      return;
+    }
+    this.statusKey = key;
+    this.statusValue = next;
+    this.notify(MARKET_CHANNELS.status, next);
+  }
+
+  /* ---------- 快照轮询 ---------- */
+
+  private async poll(): Promise<void> {
+    const symbols = this.streamSymbols();
+    if (!this.active || this.polling || symbols.length === 0) {
+      return;
+    }
+    this.polling = true;
+    try {
+      if (await this.pollTencent(symbols)) {
+        return;
+      }
+      if (!this.active || this.streamSymbols().length === 0) {
+        return;
+      }
+      if (await this.pollSina(symbols)) {
+        return;
+      }
+      if (!this.active) {
+        return;
+      }
+      this.setBase(
+        'error',
+        'A 股快照获取失败（腾讯、新浪都不可用）',
+        '检查电脑网络或防火墙；恢复后会自动继续轮询。',
+      );
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  private async pollTencent(symbols: string[]): Promise<boolean> {
+    try {
+      const query = symbols.map(apiKey).join(',');
+      const response = await fetch(`${TENCENT_URL}${query}`, { signal: AbortSignal.timeout(10_000) });
+      if (!response.ok) {
+        return false;
+      }
+      const text = new TextDecoder('gbk').decode(await response.arrayBuffer());
+      const snapshots = parseTencentSnapshot(text);
+      if (snapshots.size === 0) {
+        return false;
+      }
+      this.applySnapshotNames(snapshots);
+      this.applySnapshots(snapshots);
+      this.setBase('connected', '腾讯快照已连接（每 3 秒轮询）', '');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async pollSina(symbols: string[]): Promise<boolean> {
+    try {
+      const query = symbols.map(apiKey).join(',');
+      const response = await fetch(`${SINA_URL}${query}`, {
+        headers: { Referer: 'https://finance.sina.com.cn' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) {
+        return false;
+      }
+      const text = new TextDecoder('gbk').decode(await response.arrayBuffer());
+      const snapshots = parseSinaSnapshot(text);
+      if (snapshots.size === 0) {
+        return false;
+      }
+      this.applySnapshotNames(snapshots);
+      this.applySnapshots(snapshots, SOURCE_SINA);
+      this.setBase('connected', '新浪快照已连接（备份，每 3 秒轮询）', '');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /* ---------- 自选名称 ---------- */
+
+  /** 从快照里取出名称，补到还没有名称的自选代码上。 */
+  private applySnapshotNames(snapshots: Map<string, Snapshot>): void {
+    const updates: Record<string, string> = {};
+    for (const symbol of this.streamSymbols()) {
+      const name = snapshots.get(apiKey(symbol))?.name;
+      if (name) {
+        updates[symbol] = name;
+      }
+    }
+    this.saveNames(updates);
+  }
+
+  private saveNames(updates: Record<string, string>): void {
+    if (Object.keys(updates).length === 0) {
+      return;
+    }
+    try {
+      if (this.store.updateSymbolNames(updates)) {
+        this.notify('kchart:symbol-names', updates);
+      }
+    } catch {
+      // 名称写库失败不影响行情。
+    }
+  }
+
+  /** 给自选里所有还没有名称的代码查名称（腾讯优先，新浪备份）。 */
+  private async refreshNames(): Promise<void> {
+    if (!this.active) {
+      return;
+    }
+    if (this.namesBusy) {
+      this.namesQueued = true;
+      return;
+    }
+    this.namesBusy = true;
+    try {
+      do {
+        this.namesQueued = false;
+        const missing = this.readMissingNames();
+        if (missing.length === 0) {
+          break;
+        }
+        const names = await this.fetchNames(missing);
+        if (!this.active) {
+          break;
+        }
+        const updates: Record<string, string> = {};
+        for (const symbol of missing) {
+          const name = names.get(apiKey(symbol));
+          if (name) {
+            updates[symbol] = name;
+          }
+        }
+        this.saveNames(updates);
+      } while (this.namesQueued && this.active);
+    } finally {
+      this.namesBusy = false;
+    }
+  }
+
+  private readMissingNames(): string[] {
+    try {
+      return this.store
+        .state()
+        .symbols.filter((row) => !row.name.trim() && SYMBOL_PATTERN.test(row.symbol))
+        .map((row) => row.symbol);
+    } catch {
+      return [];
+    }
+  }
+
+  private async fetchNames(symbols: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    for (let i = 0; i < symbols.length; i += MAX_POLL_SYMBOLS) {
+      const chunk = symbols.slice(i, i + MAX_POLL_SYMBOLS);
+      const query = chunk.map(apiKey).join(',');
+      try {
+        const response = await fetch(`${TENCENT_URL}${query}`, { signal: AbortSignal.timeout(10_000) });
+        if (response.ok) {
+          const text = new TextDecoder('gbk').decode(await response.arrayBuffer());
+          for (const [key, name] of parseTencentNames(text)) {
+            out.set(key, name);
+          }
+        }
+      } catch {
+        // 腾讯失败时下面用新浪补。
+      }
+      const still = chunk.filter((symbol) => !out.has(apiKey(symbol)));
+      if (still.length === 0) {
+        continue;
+      }
+      try {
+        const response = await fetch(`${SINA_URL}${still.map(apiKey).join(',')}`, {
+          headers: { Referer: 'https://finance.sina.com.cn' },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (response.ok) {
+          const text = new TextDecoder('gbk').decode(await response.arrayBuffer());
+          for (const [key, name] of parseSinaNames(text)) {
+            out.set(key, name);
+          }
+        }
+      } catch {
+        // 名称查不到时保持为空，下次再加入或启动时重试。
+      }
+    }
+    return out;
+  }
+
+  private applySnapshots(snapshots: Map<string, Snapshot>, source = SOURCE_TENCENT): void {
+    const now = Date.now();
+    for (const symbol of this.streamSymbols()) {
+      const snapshot = snapshots.get(apiKey(symbol));
+      if (!snapshot) {
+        continue;
+      }
+      if (now - snapshot.ts * 1000 > LIVE_STALE_MS) {
+        // 休市或停牌：快照时间太旧，不合成 K 线。
+        continue;
+      }
+      this.applySnapshot(symbol, snapshot, source);
+    }
+  }
+
+  /** 把一条快照并入当前分钟的本地 K 线；跨分钟时自动开新的一分钟。 */
+  private applySnapshot(symbol: string, snapshot: Snapshot, source: string): void {
+    if (!this.active || !this.streamSymbols().includes(symbol)) {
+      return;
+    }
+    const minute = Math.floor(snapshot.ts / 60) * 60;
+    const cum = Math.max(0, snapshot.cumVolume);
+    let bar = this.live.get(symbol);
+    if (bar && minute < bar.ts) {
+      return;
+    }
+    if (!bar || minute > bar.ts) {
+      // 跨分钟：同一交易日的累计量继续增加，就用上一分钟最后的累计量作为新一分钟的起点；
+      // 跨日或累计量变小时（新交易日重新计数）从 0 开始。
+      const baseCum = bar && cum >= bar.lastCum ? bar.lastCum : 0;
+      bar = {
+        ts: minute,
+        baseCum,
+        lastCum: Math.max(cum, baseCum),
+        open: snapshot.price,
+        high: snapshot.price,
+        low: snapshot.price,
+        close: snapshot.price,
+      };
+      this.live.set(symbol, bar);
+    } else {
+      bar.high = Math.max(bar.high, snapshot.price);
+      bar.low = Math.min(bar.low, snapshot.price);
+      bar.close = snapshot.price;
+      bar.lastCum = Math.max(bar.lastCum, cum);
+    }
+    const input: BarInput = {
+      symbol,
+      timeframe: '1m',
+      ts: bar.ts,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: Math.max(0, cum - bar.baseCum),
+      source,
+    };
+    try {
+      const changed = this.store.upsertBars([input]);
+      if (changed === 0) {
+        return;
+      }
+      this.notify(MARKET_CHANNELS.bar, {
+        symbol,
+        bar: {
+          time: input.ts,
+          open: input.open,
+          high: input.high,
+          low: input.low,
+          close: input.close,
+          volume: input.volume,
+          source: input.source,
+        },
+      });
+    } catch {
+      // 写库失败时不打断轮询。
+    }
+  }
+
+  /* ---------- 东财历史回填 ---------- */
+
+  private enqueueHistory(symbols: string[]): void {
+    const pending = new Set(this.queue);
+    for (const symbol of symbols) {
+      if (!pending.has(symbol) && this.symbols.includes(symbol)) {
+        this.queue.push(symbol);
+        pending.add(symbol);
+      }
+    }
+    if (!this.historyBusy) {
+      void this.runHistory();
+    }
+  }
+
+  private async runHistory(): Promise<void> {
+    this.historyBusy = true;
+    try {
+      while (this.active && this.queue.length > 0) {
+        const symbol = this.queue.shift() as string;
+        if (!this.symbols.includes(symbol)) {
+          continue;
+        }
+        await this.fetchHistory(symbol);
+        if (this.queue.length > 0) {
+          await sleep(150);
+        }
+      }
+    } finally {
+      this.historyBusy = false;
+      if (this.active && this.queue.length > 0) {
+        void this.runHistory();
+      }
+    }
+  }
+
+  private async fetchHistory(symbol: string): Promise<void> {
+    let minuteAdded = false;
+    let dailyAdded = false;
+    let failed: unknown = null;
+    try {
+      const bars = await this.fetchMinuteHistory(symbol);
+      if (!this.active) {
+        return;
+      }
+      if (bars.length > 0) {
+        minuteAdded = this.saveBars(symbol, bars, '1m', SOURCE_EASTMONEY);
+      }
+    } catch (error) {
+      failed = error;
+    }
+    try {
+      const bars = await this.fetchDailyHistory(symbol);
+      if (!this.active) {
+        return;
+      }
+      if (bars.length > 0) {
+        dailyAdded = this.saveBars(symbol, bars, '1D', SOURCE_EASTMONEY_DAILY);
+      }
+    } catch (error) {
+      failed = failed ?? error;
+    }
+    if (!this.active) {
+      return;
+    }
+    if (minuteAdded || dailyAdded) {
+      this.notify(MARKET_CHANNELS.refreshed, { symbol });
+    }
+    if (failed) {
+      this.setNotice(
+        `A 股历史 K 线获取失败（${symbol}）：${failed instanceof Error ? failed.message : String(failed)}`,
+      );
+    } else if (this.notice) {
+      this.setNotice('');
+    }
+  }
+
+  private saveBars(symbol: string, bars: ParsedBar[], timeframe: string, source: string): boolean {
+    const inputs: BarInput[] = bars.map((bar) => ({
+      symbol,
+      timeframe,
+      ts: bar.ts,
+      open: bar.open,
+      high: bar.high,
+      low: bar.low,
+      close: bar.close,
+      volume: bar.volume,
+      source,
+    }));
+    try {
+      return this.store.upsertBars(inputs) > 0;
+    } catch {
+      // 写库失败不打断其他来源。
+      return false;
+    }
+  }
+
+  /** 东财多日分时（最近 5 个交易日，约 1200 根 1 分钟 K 线）。 */
+  private async fetchMinuteHistory(symbol: string): Promise<ParsedBar[]> {
+    const url =
+      `${EASTMONEY_TRENDS_URL}?secid=${eastmoneySecid(symbol)}` +
+      '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58' +
+      `&ndays=${TRENDS_DAYS}&iscr=0`;
+    const rows = await this.fetchEastmoneyRows(url, 'trends');
+    const bars: ParsedBar[] = [];
+    let prevDay = '';
+    let prevClose = 0;
+    for (const row of rows) {
+      // 每行格式："YYYY-MM-DD HH:MM,开,收,高,低,量(手),额,均价"
+      if (typeof row !== 'string') {
+        continue;
+      }
+      const fields = row.split(',');
+      if (fields.length < 6) {
+        continue;
+      }
+      const [day, hm] = fields[0].split(' ');
+      const ts = day && hm ? beijingTime(day, hm) : null;
+      const rawOpen = numberField(fields[1]) ?? 0;
+      const close = numberField(fields[2]);
+      const high = numberField(fields[3]);
+      const low = numberField(fields[4]);
+      const volume = numberField(fields[5]) ?? 0;
+      if (ts === null || close === null || high === null || low === null || close <= 0) {
+        continue;
+      }
+      // 东财多日分时里，只有当天的开盘价有效；以前各天的开盘价是 0，
+      // 这时用同一交易日上一分钟的收盘价当开盘价（当天第一根用收盘价）。
+      const open = rawOpen > 0 ? rawOpen : day === prevDay ? prevClose : close;
+      bars.push({ ts, open, high, low, close, volume });
+      prevDay = day;
+      prevClose = close;
+    }
+    return bars;
+  }
+
+  /**
+   * 东财日线（等比前复权）：东财自带的 fqt=1（等差前复权）对高分红股早期会出现负价，
+   * 所以改用 fqt=2（后复权，始终为正）再按最新一天的实际收盘价等比缩放，
+   * 这样最新价格与实际价一致、除权日不跳空、历史也不会出现负数。
+   */
+  private async fetchDailyHistory(symbol: string): Promise<ParsedBar[]> {
+    const secid = eastmoneySecid(symbol);
+    const adjustedRows = await this.fetchEastmoneyRows(this.dailyKlineUrl(secid, 2), 'klines');
+    const rawRows = await this.fetchEastmoneyRows(this.dailyKlineUrl(secid, 0), 'klines');
+    const adjusted = this.parseDailyRows(adjustedRows);
+    const raw = this.parseDailyRows(rawRows);
+    if (adjusted.length === 0) {
+      return [];
+    }
+    // 用两个序列最后一个相同交易日的收盘价求等比缩放系数。
+    let factor = 1;
+    const actualByTs = new Map(raw.map((bar) => [bar.ts, bar.close]));
+    for (let i = adjusted.length - 1; i >= 0; i -= 1) {
+      const actual = actualByTs.get(adjusted[i].ts);
+      if (actual !== undefined && actual > 0 && adjusted[i].close > 0) {
+        factor = actual / adjusted[i].close;
+        break;
+      }
+    }
+    return adjusted.map((bar) => ({
+      ts: bar.ts,
+      open: scalePrice(bar.open, factor),
+      high: scalePrice(bar.high, factor),
+      low: scalePrice(bar.low, factor),
+      close: scalePrice(bar.close, factor),
+      volume: bar.volume,
+    }));
+  }
+
+  private dailyKlineUrl(secid: string, fqt: 0 | 1 | 2): string {
+    return (
+      `${EASTMONEY_URL}?secid=${secid}&ut=fa5fd1943c7b386f172d6893dbfba10b` +
+      `&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=${fqt}&beg=0&end=20500101&lmt=10000`
+    );
+  }
+
+  private parseDailyRows(rows: unknown[]): ParsedBar[] {
+    const bars: ParsedBar[] = [];
+    for (const row of rows) {
+      // 每行格式："YYYY-MM-DD,开,收,高,低,量(手),额"。
+      const parsed = this.parseHistoryRow(row);
+      if (parsed && parsed.open > 0 && parsed.close > 0 && parsed.high > 0 && parsed.low > 0) {
+        bars.push(parsed);
+      }
+    }
+    return bars;
+  }
+
+  private async fetchEastmoneyRows(url: string, field: 'klines' | 'trends'): Promise<unknown[]> {
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      rc?: unknown;
+      data?: Record<string, unknown> | null;
+    };
+    if (Number(payload.rc ?? -1) !== 0) {
+      throw new Error('返回错误');
+    }
+    const rows = payload.data?.[field];
+    return Array.isArray(rows) ? rows : [];
+  }
+
+  /** 解析东财日线一行："YYYY-MM-DD,开,收,高,低,量(手),额"。 */
+  private parseHistoryRow(row: unknown): ParsedBar | null {
+    if (typeof row !== 'string') {
+      return null;
+    }
+    const fields = row.split(',');
+    if (fields.length < 6) {
+      return null;
+    }
+    // 日线时间存为当天 UTC 中午（北京时间 20:00），按美东交易日分组时不会掉到前一天。
+    const day = fields[0].trim();
+    const ms = Date.parse(`${day}T12:00:00Z`);
+    const ts = Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+    const open = numberField(fields[1]);
+    const close = numberField(fields[2]);
+    const high = numberField(fields[3]);
+    const low = numberField(fields[4]);
+    const volume = numberField(fields[5]) ?? 0;
+    if (ts === null || open === null || close === null || high === null || low === null) {
+      return null;
+    }
+    return { ts, open, high, low, close, volume };
+  }
+
+  private readSymbols(): string[] {
+    try {
+      return this.store.state().symbols.map((row) => row.symbol);
+    } catch {
+      return [];
+    }
+  }
+}

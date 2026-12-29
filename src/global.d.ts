@@ -68,6 +68,7 @@ interface KChartBridge {
   onBar(callback: (payload: BarEvent) => void): () => void;
   onBarsRefreshed(callback: (payload: BarsRefreshedEvent) => void): () => void;
   onProviderStatus(callback: (payload: ProviderStatus) => void): () => void;
+  onSymbolNames(callback: (payload: Record<string, string>) => void): () => void;
 }
 
 interface Window {

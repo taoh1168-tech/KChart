@@ -61,7 +61,7 @@ export function isMarketId(value: unknown): value is MarketId {
 export function normalizeSymbol(raw: unknown): string {
   const symbol = String(raw ?? '').trim().toUpperCase();
   if (!SYMBOL_PATTERN.test(symbol)) {
-    throw new Error('代码格式不对：只允许字母、数字、点、短横线、^、=，长度 1–20 位，例如 AAPL、600519、BTCUSDT。');
+    throw new Error('代码格式不对：只允许字母、数字、点、短横线、^、=，长度 1–20 位，例如 AAPL、600519、SH000001、BTCUSDT。');
   }
   return symbol;
 }
@@ -118,6 +118,25 @@ export class MarketStore {
     return this.state();
   }
 
+  /** 给自选里还没有名称的代码补上名称；返回是否有更新。 */
+  updateSymbolNames(names: Record<string, string>): boolean {
+    const db = this.requireDb();
+    const statement = db.prepare("UPDATE watchlist SET name = ? WHERE symbol = ? AND name = ''");
+    let changed = false;
+    for (const [rawSymbol, rawName] of Object.entries(names)) {
+      const symbol = String(rawSymbol ?? '').trim().toUpperCase();
+      const name = String(rawName ?? '').trim().slice(0, 40);
+      if (!symbol || !name) {
+        continue;
+      }
+      const result = statement.run(name, symbol);
+      if (Number(result.changes) > 0) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   removeSymbol(rawSymbol: unknown): StoreState {
     const db = this.requireDb();
     const symbol = normalizeSymbol(rawSymbol);
@@ -125,7 +144,7 @@ export class MarketStore {
     if (Number(result.changes) === 0) {
       throw new Error(`${this.activeLabel()}自选里没有「${symbol}」。`);
     }
-    if (this.active === 'us' || this.active === 'crypto') {
+    if (this.active === 'us' || this.active === 'crypto' || this.active === 'cn') {
       db.prepare('DELETE FROM bars WHERE symbol = ?').run(symbol);
     }
     return this.state();
@@ -158,7 +177,8 @@ export class MarketStore {
     }
     // 同一分钟只存一个来源。优先级（高到低）：
     // 加密：binance_ws（Binance 实时） > bybit_ws（Bybit 备份实时） > binance_rest（Binance 历史） > bybit_rest（Bybit 历史）。
-    // 实时流必须高于历史 HTTP 回填，否则备份源实时 K 线会被回填的同一分钟数据挡住。
+    // 实时流必须高于历史回填，否则备份源实时 K 线会被回填的同一分钟数据挡住。
+    // A 股：tencent_snapshot（腾讯快照合成） > sina_snapshot（新浪快照备份） > eastmoney_1m / eastmoney_1d（东财历史）。
     // 美股：massive_sip（Massive 收盘全市场） > alpaca_sip（Alpaca 全市场 SIP） > alpaca_iex（IEX 实时）
     // > tiingo_24x5（Tiingo 24x5 衍生） > tiingo_iex（Tiingo IEX）。
     // 同级覆盖（同一来源刷新）；低优先级不覆盖高优先级。Massive 收盘回补用于校正当天数据，Tiingo 只填空缺。
@@ -173,6 +193,10 @@ export class MarketStore {
         volume = excluded.volume,
         source = excluded.source
       WHERE (CASE excluded.source
+               WHEN 'tencent_snapshot' THEN 13
+               WHEN 'sina_snapshot' THEN 12
+               WHEN 'eastmoney_1m' THEN 11
+               WHEN 'eastmoney_1d' THEN 11
                WHEN 'binance_ws' THEN 10
                WHEN 'bybit_ws' THEN 9
                WHEN 'binance_rest' THEN 8
@@ -186,6 +210,10 @@ export class MarketStore {
              END)
             >=
             (CASE bars.source
+               WHEN 'tencent_snapshot' THEN 13
+               WHEN 'sina_snapshot' THEN 12
+               WHEN 'eastmoney_1m' THEN 11
+               WHEN 'eastmoney_1d' THEN 11
                WHEN 'binance_ws' THEN 10
                WHEN 'bybit_ws' THEN 9
                WHEN 'binance_rest' THEN 8
@@ -285,7 +313,7 @@ export class MarketStore {
           added_at TEXT NOT NULL
         );
       `);
-      if (market === 'us' || market === 'crypto') {
+      if (market === 'us' || market === 'crypto' || market === 'cn') {
         db.exec(`
           CREATE TABLE IF NOT EXISTS bars (
             symbol TEXT NOT NULL,
@@ -328,8 +356,8 @@ export class MarketStore {
 
   private requireBarsDb(): DatabaseSync {
     const db = this.requireDb();
-    if (this.active !== 'us' && this.active !== 'crypto') {
-      throw new Error('只有美股和加密数据库保存 K 线。');
+    if (this.active !== 'us' && this.active !== 'crypto' && this.active !== 'cn') {
+      throw new Error('只有美股、加密和 A 股数据库保存 K 线。');
     }
     return db;
   }

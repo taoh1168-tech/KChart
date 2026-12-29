@@ -33,4 +33,6 @@ contextBridge.exposeInMainWorld('kchart', {
     subscribe('kchart:bars-refreshed', callback),
   onProviderStatus: (callback: (payload: ProviderStatus) => void) =>
     subscribe('kchart:provider-status', callback),
+  onSymbolNames: (callback: (payload: Record<string, string>) => void) =>
+    subscribe('kchart:symbol-names', callback),
 });

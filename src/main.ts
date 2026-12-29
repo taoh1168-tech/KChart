@@ -91,7 +91,7 @@ const TF_SECONDS: Record<string, number> = {
 const SLOTS = ['a', 'b', 'c'];
 const SYMBOL_PLACEHOLDER: Record<string, string> = {
   us: '代码，如 AAPL',
-  cn: '代码，如 600519',
+  cn: '代码，如 600519、399001、SH000001',
   crypto: '代码，如 BTCUSDT',
 };
 
@@ -278,6 +278,8 @@ const paneCharts: Array<PaneChart | null> = [null, null, null];
 const loadTokens = [0, 0, 0];
 const paneBars: BarRow[][] = [[], [], []];
 const barsCache = new Map<string, BarRow[]>();
+/** A 股日线历史（东财日线，1D 视图专用），与 1 分钟缓存分开。 */
+const dailyCache = new Map<string, BarRow[]>();
 
 function savePrefs(): void {
   try {
@@ -1265,13 +1267,17 @@ function createPaneChart(index: number, symbol: string): PaneChart {
   return chartState;
 }
 
+function paneUsesDailyHistory(tf: string): boolean {
+  return state?.activeMarket === 'cn' && tf === '1D';
+}
+
 function applyChartData(index: number, symbol: string): void {
   const chartState = paneCharts[index];
   if (!chartState || chartState.symbol !== symbol) {
     return;
   }
-  const raw = barsCache.get(symbol) ?? [];
   const tf = paneTimeframe(SLOTS[index]);
+  const raw = (paneUsesDailyHistory(tf) ? dailyCache.get(symbol) : barsCache.get(symbol)) ?? [];
   chartState.renderedTf = tf;
   const bars = aggregateBars(raw, tf);
   paneBars[index] = bars;
@@ -1314,8 +1320,9 @@ function requestPaneBars(index: number, symbol: string, showLoading: boolean): v
     chartState.status = 'loading';
     chartState.error = '';
   }
+  const fetchTf = paneUsesDailyHistory(paneTimeframe(SLOTS[index])) ? '1D' : '1m';
   window.kchart
-    .getBars(symbol, '1m')
+    .getBars(symbol, fetchTf)
     .then((result) => {
       if (loadTokens[index] !== token) {
         return;
@@ -1332,7 +1339,11 @@ function requestPaneBars(index: number, symbol: string, showLoading: boolean): v
         }
         return;
       }
-      barsCache.set(symbol, result.bars);
+      if (fetchTf === '1D') {
+        dailyCache.set(symbol, result.bars);
+      } else {
+        barsCache.set(symbol, result.bars);
+      }
       applyChartData(index, symbol);
       renderPanes();
     })
@@ -1427,6 +1438,30 @@ function sourceBadge(source: string): SourceBadge {
         text: 'Bybit · 备份历史',
         title: '来源：Bybit 公开 REST（Binance 历史获取失败时的备份源）/ 现货 1 分钟 K 线',
       };
+    case 'tencent_snapshot':
+      return {
+        cls: 'is-live',
+        text: '腾讯 · 快照轮询',
+        title: '来源：腾讯 qt.gtimg.cn 快照（每 3 秒轮询），本地合成为 1 分钟 K 线',
+      };
+    case 'sina_snapshot':
+      return {
+        cls: 'is-tiingo',
+        text: '新浪 · 快照备份',
+        title: '来源：新浪 hq.sinajs.cn 快照（腾讯不可用时的备份源），本地合成为 1 分钟 K 线',
+      };
+    case 'eastmoney_1m':
+      return {
+        cls: 'is-delayed',
+        text: '东财 · 1 分钟历史',
+        title: '来源：东方财富 push2his 多日分时 / 最近 5 个交易日 1 分钟历史 K 线（非官方接口，仅个人研究）',
+      };
+    case 'eastmoney_1d':
+      return {
+        cls: 'is-delayed',
+        text: '东财 · 日线历史',
+        title: '来源：东方财富 push2his 日线（等比前复权，非官方接口，仅个人研究）',
+      };
     default:
       return { cls: 'is-delayed', text: source, title: `来源：${source}` };
   }
@@ -1440,7 +1475,7 @@ function renderProviderBanner(market: string, provider: ProviderStatus): void {
   const show =
     market === 'us'
       ? provider.state === 'unconfigured' || failing || provider.hint !== ''
-      : market === 'crypto' && (failing || provider.hint !== '');
+      : (market === 'crypto' || market === 'cn') && (failing || provider.hint !== '');
   if (!show) {
     providerBanner.hidden = true;
     return;
@@ -1452,7 +1487,7 @@ function renderProviderBanner(market: string, provider: ProviderStatus): void {
   providerBannerHint.textContent = provider.hint;
   providerBannerHint.hidden = !provider.hint;
   providerBannerRetry.disabled = busy;
-  const retryLabel = market === 'crypto' ? '重新连接' : '重新读取 Key 并重连';
+  const retryLabel = market === 'us' ? '重新读取 Key 并重连' : '重新连接';
   providerBannerRetry.textContent = busy ? '重连中…' : retryLabel;
 }
 
@@ -1485,7 +1520,11 @@ function renderPanes(): void {
     } else {
       const chartState = paneCharts[i];
       if (chartState && chartState.status === 'ready' && chartState.renderedTf !== viewTf) {
-        applyChartData(i, pane.symbol);
+        if (paneUsesDailyHistory(viewTf) && !dailyCache.has(pane.symbol)) {
+          requestPaneBars(i, pane.symbol, true);
+        } else {
+          applyChartData(i, pane.symbol);
+        }
       }
     }
 
@@ -1602,6 +1641,10 @@ function handleLiveBar(payload: BarEvent): void {
     const pane = panes[i];
     const chartState = paneCharts[i];
     if (!pane || pane.symbol !== symbol || !chartState || chartState.status !== 'ready') {
+      continue;
+    }
+    // A 股日线用东财日线历史，不用 1 分钟数据重算。
+    if (paneUsesDailyHistory(paneTimeframe(SLOTS[i]))) {
       continue;
     }
     const bars = aggregateBars(cached, paneTimeframe(SLOTS[i]));
@@ -1755,6 +1798,7 @@ function render(): void {
           return;
         }
         barsCache.clear();
+        dailyCache.clear();
         panes = [null, null, null];
         activeSlot = 0;
         drawingCtl?.cancelTransient();
@@ -1766,8 +1810,17 @@ function render(): void {
   );
 
   const provider = currentState.provider;
-  if (currentState.activeMarket === 'us' || currentState.activeMarket === 'crypto') {
-    const idleText = currentState.activeMarket === 'us' ? 'Alpaca 待连接' : '加密行情待连接';
+  if (
+    currentState.activeMarket === 'us' ||
+    currentState.activeMarket === 'crypto' ||
+    currentState.activeMarket === 'cn'
+  ) {
+    const idleText =
+      currentState.activeMarket === 'us'
+        ? 'Alpaca 待连接'
+        : currentState.activeMarket === 'crypto'
+          ? '加密行情待连接'
+          : 'A 股行情待连接';
     providerStatusEl.textContent = `个人自用 · ${provider.text || idleText}`;
     providerStatusEl.dataset.state = provider.state;
     providerStatusEl.title = provider.hint ? `${provider.text}。${provider.hint}` : provider.text;
@@ -1792,7 +1845,7 @@ let lastVisibleKey = '';
 function syncVisibleSymbols(): void {
   const market = state?.activeMarket ?? '';
   const symbols: string[] = [];
-  if (market === 'crypto') {
+  if (market === 'crypto' || market === 'cn') {
     const count = layoutDef().count;
     for (let i = 0; i < count; i += 1) {
       const symbol = panes[i]?.symbol;
@@ -1846,13 +1899,14 @@ function commitPaneSymbol(index: number): void {
   }
   // 不在自选里：先加入自选（会触发历史回填与实时订阅），成功后再放进这个视图。
   const before = panes[index];
-  void run(() => window.kchart.addSymbol(symbol, '')).then((ok) => {
+  void run(() => window.kchart.addSymbol(symbol, defaultSymbolName(symbol))).then((ok) => {
     if (!ok) {
       renderPanes();
       return;
     }
     if (panes[index] === before) {
-      panes[index] = { symbol, name: '' };
+      const added = state?.symbols.find((row) => row.symbol === symbol);
+      panes[index] = { symbol, name: added?.name ?? defaultSymbolName(symbol) };
       persistPanes();
       render();
     }
@@ -1897,6 +1951,40 @@ async function run(action: () => Promise<KChartResult>): Promise<boolean> {
   return ok;
 }
 
+// 常见 A 股指数代码的固定中文名称。
+const CN_INDEX_NAMES: Record<string, string> = {
+  SH000001: '上证指数',
+  SH000016: '上证50',
+  SH000300: '沪深300',
+  SH000688: '科创50',
+  SH000905: '中证500',
+  '399001': '深证成指',
+  SZ399001: '深证成指',
+  '399006': '创业板指',
+  SZ399006: '创业板指',
+};
+
+/** A 股指数代码的默认名称；其他代码返回空字符串。 */
+function defaultSymbolName(symbol: string): string {
+  if (state?.activeMarket !== 'cn') {
+    return '';
+  }
+  return CN_INDEX_NAMES[symbol.trim().toUpperCase()] ?? '';
+}
+
+// 代码输入框变化时，名称框为空（或还是上次自动填的名称）就自动填上指数名称。
+let lastAutoName = '';
+function syncIndexName(): void {
+  if (nameInput.value.trim() !== '' && nameInput.value !== lastAutoName) {
+    return;
+  }
+  const auto = defaultSymbolName(symbolInput.value);
+  nameInput.value = auto;
+  lastAutoName = auto;
+}
+
+symbolInput.addEventListener('input', syncIndexName);
+
 addForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const symbol = symbolInput.value.trim();
@@ -1905,10 +1993,12 @@ addForm.addEventListener('submit', (event) => {
     symbolInput.focus();
     return;
   }
-  void run(() => window.kchart.addSymbol(symbol, nameInput.value.trim())).then((ok) => {
+  const name = nameInput.value.trim() || defaultSymbolName(symbol);
+  void run(() => window.kchart.addSymbol(symbol, name)).then((ok) => {
     if (ok) {
       symbolInput.value = '';
       nameInput.value = '';
+      lastAutoName = '';
       symbolInput.focus();
     }
   });
@@ -1998,6 +2088,43 @@ window.kchart.onBarsRefreshed(handleBarsRefreshed);
 window.kchart.onProviderStatus((status) => {
   if (state) {
     state.provider = status;
+    render();
+  }
+});
+
+// 主进程查到自选代码的名称后更新自选列表和视图标题。
+window.kchart.onSymbolNames((names) => {
+  if (!state) {
+    return;
+  }
+  let changed = false;
+  let panesChanged = false;
+  const symbols = state.symbols.map((row) => {
+    const found = names[row.symbol];
+    if (found && !row.name) {
+      changed = true;
+      return { ...row, name: found };
+    }
+    return row;
+  });
+  panes = panes.map((pane) => {
+    if (!pane) {
+      return pane;
+    }
+    const found = names[pane.symbol];
+    if (found && !pane.name) {
+      panesChanged = true;
+      return { ...pane, name: found };
+    }
+    return pane;
+  });
+  if (changed) {
+    state = { ...state, symbols };
+  }
+  if (panesChanged) {
+    persistPanes();
+  }
+  if (changed || panesChanged) {
     render();
   }
 });

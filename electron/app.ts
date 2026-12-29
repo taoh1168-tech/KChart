@@ -133,6 +133,7 @@ export function startApp(options: StartOptions = {}): BrowserWindow {
     backgroundColor: '#0b1220',
     autoHideMenuBar: true,
     title: 'KChart',
+    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

@@ -2,6 +2,8 @@ import { CandlestickSeries, ColorType, createChart, CrosshairMode, HistogramSeri
 import type { CandlestickData, HistogramData, IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
 import { layoutIcon, TOOLS, UI_ICONS } from './icons';
 import type { LayoutId } from './icons';
+import { DrawingController, parseDrawings } from './drawings';
+import type { ActiveTool, Drawing } from './drawings';
 
 function byId<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -91,6 +93,9 @@ interface UiPrefs {
   sidebarOpen: boolean;
   panes: Array<PaneSymbol | null>;
   panesMarket: string | null;
+  drawings: Record<string, Drawing[]>;
+  crosshair: boolean;
+  magnet: boolean;
 }
 
 interface PaneView {
@@ -130,6 +135,9 @@ const DEFAULT_PREFS: UiPrefs = {
   sidebarOpen: true,
   panes: [null, null, null],
   panesMarket: null,
+  drawings: {},
+  crosshair: true,
+  magnet: false,
 };
 const SAVED_SYMBOL_PATTERN = /^[A-Z0-9^][A-Z0-9.\-^=]{0,19}$/;
 
@@ -158,7 +166,12 @@ function parseSavedPanes(value: unknown): Array<PaneSymbol | null> {
 }
 
 function defaultPrefs(): UiPrefs {
-  return { ...DEFAULT_PREFS, timeframes: { ...DEFAULT_PREFS.timeframes }, panes: [null, null, null] };
+  return {
+    ...DEFAULT_PREFS,
+    timeframes: { ...DEFAULT_PREFS.timeframes },
+    panes: [null, null, null],
+    drawings: {},
+  };
 }
 
 function loadPrefs(): UiPrefs {
@@ -179,7 +192,10 @@ function loadPrefs(): UiPrefs {
     const sidebarOpen = typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : DEFAULT_PREFS.sidebarOpen;
     const panes = parseSavedPanes(parsed.panes);
     const panesMarket = typeof parsed.panesMarket === 'string' ? parsed.panesMarket : null;
-    return { layout, timeframes, sidebarOpen, panes, panesMarket };
+    const drawings = parseDrawings(parsed.drawings);
+    const crosshair = typeof parsed.crosshair === 'boolean' ? parsed.crosshair : DEFAULT_PREFS.crosshair;
+    const magnet = typeof parsed.magnet === 'boolean' ? parsed.magnet : DEFAULT_PREFS.magnet;
+    return { layout, timeframes, sidebarOpen, panes, panesMarket, drawings, crosshair, magnet };
   } catch {
     return defaultPrefs();
   }
@@ -192,10 +208,15 @@ let panes: Array<PaneSymbol | null> = prefs.panes.map((pane) => (pane ? { ...pan
 let activeSlot = 0;
 let popoverOpen = false;
 let tfMenuOpen = -1;
+let activeTool: ActiveTool = 'cursor';
+let crosshairOn = prefs.crosshair;
+let magnetOn = prefs.magnet;
+let drawingCtl: DrawingController | null = null;
 
 const paneViews: PaneView[] = [];
 const paneCharts: Array<PaneChart | null> = [null, null, null];
 const loadTokens = [0, 0, 0];
+const paneBars: BarRow[][] = [[], [], []];
 const barsCache = new Map<string, BarRow[]>();
 
 function savePrefs(): void {
@@ -286,12 +307,69 @@ function buildRail(): void {
       button.disabled = !tool.enabled;
       button.title = tool.enabled ? tool.label : `${tool.label}（接入图表后可用）`;
       button.setAttribute('aria-label', tool.label);
+      button.setAttribute('aria-pressed', 'false');
       if (tool.enabled) {
-        button.setAttribute('aria-pressed', 'true');
+        button.addEventListener('click', () => handleToolClick(tool.id));
       }
       return button;
     }),
   );
+  syncRailUi();
+}
+
+function crosshairMode(): CrosshairMode {
+  if (magnetOn) {
+    return CrosshairMode.Magnet;
+  }
+  return crosshairOn ? CrosshairMode.Normal : CrosshairMode.Hidden;
+}
+
+function applyCrosshairMode(): void {
+  for (const paneChart of paneCharts) {
+    paneChart?.chart.applyOptions({ crosshair: { mode: crosshairMode() } });
+  }
+}
+
+function handleToolClick(id: string): void {
+  if (id === 'crosshair') {
+    crosshairOn = !crosshairOn;
+    prefs.crosshair = crosshairOn;
+    savePrefs();
+    applyCrosshairMode();
+    syncRailUi();
+    return;
+  }
+  if (id === 'magnet') {
+    magnetOn = !magnetOn;
+    prefs.magnet = magnetOn;
+    savePrefs();
+    applyCrosshairMode();
+    syncRailUi();
+    return;
+  }
+  if (id === 'cursor') {
+    setActiveTool('cursor');
+    return;
+  }
+  setActiveTool(activeTool === id ? 'cursor' : (id as ActiveTool));
+}
+
+function setActiveTool(tool: ActiveTool): void {
+  if (activeTool === tool) {
+    return;
+  }
+  activeTool = tool;
+  drawingCtl?.cancelTransient();
+  syncRailUi();
+}
+
+function syncRailUi(): void {
+  for (const button of railEl.querySelectorAll<HTMLButtonElement>('.rail-btn')) {
+    const id = button.dataset.tool ?? '';
+    const pressed =
+      id === 'crosshair' ? crosshairOn : id === 'magnet' ? magnetOn : id === activeTool;
+    button.setAttribute('aria-pressed', String(pressed));
+  }
 }
 
 function buildLayoutPopover(): void {
@@ -623,6 +701,7 @@ function volumePoint(bar: BarRow): HistogramData<UTCTimestamp> {
 
 function destroyPaneChart(index: number): void {
   loadTokens[index] += 1;
+  paneBars[index] = [];
   const chartState = paneCharts[index];
   if (chartState) {
     try {
@@ -650,7 +729,7 @@ function createPaneChart(index: number, symbol: string): PaneChart {
     },
     rightPriceScale: { borderColor: '#1c2942', minimumWidth: 62 },
     timeScale: { borderColor: '#1c2942', timeVisible: true, secondsVisible: false, rightOffset: 5 },
-    crosshair: { mode: CrosshairMode.Normal },
+    crosshair: { mode: crosshairMode() },
   });
   const candles = chart.addSeries(CandlestickSeries, {
     upColor: '#26a69a',
@@ -690,6 +769,7 @@ function applyChartData(index: number, symbol: string): void {
   const tf = paneTimeframe(SLOTS[index]);
   chartState.renderedTf = tf;
   const bars = aggregateBars(raw, tf);
+  paneBars[index] = bars;
   if (bars.length === 0) {
     chartState.status = 'empty';
     chartState.lastSource = '';
@@ -992,6 +1072,19 @@ function handleLiveBar(payload: BarEvent): void {
     if (!lastBar) {
       continue;
     }
+    // 只改最后一根，和 chart.update 保持一致；不能整段替换，否则会和图表已有的数据错位。
+    const paneList = paneBars[i];
+    const paneLast = paneList[paneList.length - 1];
+    if (!paneLast) {
+      continue;
+    }
+    if (lastBar.time === paneLast.time) {
+      paneList[paneList.length - 1] = lastBar;
+    } else if (lastBar.time > paneLast.time) {
+      paneList.push(lastBar);
+    } else {
+      continue;
+    }
     chartState.candles.update(candlePoint(lastBar));
     chartState.volume.update(volumePoint(lastBar));
     chartState.lastSource = bar.source;
@@ -1126,6 +1219,7 @@ function render(): void {
         barsCache.clear();
         panes = [null, null, null];
         activeSlot = 0;
+        drawingCtl?.cancelTransient();
         persistPanes(market.id);
         void run(() => window.kchart.switchMarket(market.id));
       });
@@ -1148,6 +1242,7 @@ function render(): void {
   renderPanes();
   renderSidebar(currentState);
   syncLayoutUi();
+  syncRailUi();
 }
 
 function selectPane(index: number): void {
@@ -1302,6 +1397,31 @@ sidebarClose.addEventListener('click', () => {
 buildRail();
 buildLayoutPopover();
 buildPanes();
+drawingCtl = new DrawingController({
+  hosts: [0, 1, 2].map((index) => ({
+    getChart: () => paneCharts[index]?.chart ?? null,
+    getSeries: () => paneCharts[index]?.candles ?? null,
+    getBars: () => paneBars[index],
+    getContainer: () => paneViews[index]?.chartEl.parentElement ?? null,
+    getKey: () => {
+      const pane = panes[index];
+      const market = state?.activeMarket;
+      return pane && market ? `${market}:${pane.symbol}` : '';
+    },
+  })),
+  getActivePane: () => activeSlot,
+  getTool: () => activeTool,
+  isMagnet: () => magnetOn,
+  getDrawings: (key) => prefs.drawings[key] ?? [],
+  saveDrawings: (key, list) => {
+    prefs.drawings[key] = list;
+    savePrefs();
+  },
+  onToolFinished: () => {
+    activeTool = 'cursor';
+    syncRailUi();
+  },
+});
 sidebarToggle.innerHTML = UI_ICONS.sidebar;
 sidebarClose.innerHTML = UI_ICONS.close;
 

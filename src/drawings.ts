@@ -1415,35 +1415,48 @@ export class DrawingController {
       this.lastSig[pane] = '';
     };
     const onMove = (ev: PointerEvent): void => update(ev.clientX, ev.clientY);
-    // 鼠标靠近绘图区左右边缘时自动平移时间轴；越靠近边缘越快，每帧最多移动 PAN_MAX 像素。
+    // 鼠标靠近绘图区左右边缘时自动平移时间轴；速度随深入程度平滑升高，
+    // 再做指数平滑，避免突然加速。每帧最多移动 PAN_MAX 像素。
     const PAN_EDGE = 36;
     const PAN_MAX = 6;
+    const PAN_RAMP_MS = 120;
     let panFrame = 0;
-    const pan = (): void => {
+    let panSpeed = 0;
+    let panLast = 0;
+    const pan = (now: number): void => {
       if (this.drag !== drag) {
         return;
       }
+      const dtMs = panLast > 0 ? Math.min(50, Math.max(1, now - panLast)) : 16;
+      panLast = now;
       const ts = this.opts.hosts[pane]?.getChart()?.timeScale();
       const r = container.getBoundingClientRect();
       const x = lastX - r.left;
       const y = lastY - r.top;
       const right = this.plotRight(pane, r.width);
+      let target = 0;
       if (ts && y >= 0 && y <= r.height) {
-        let px = 0;
-        if (x < PAN_EDGE) {
-          const ratio = Math.min(1, (PAN_EDGE - x) / PAN_EDGE);
-          px = -ratio * ratio * PAN_MAX;
-        } else if (x > right - PAN_EDGE) {
-          const ratio = Math.min(1, (x - (right - PAN_EDGE)) / PAN_EDGE);
-          px = ratio * ratio * PAN_MAX;
-        }
-        const spacing = ts.options().barSpacing;
-        const range = ts.getVisibleLogicalRange();
-        if (px !== 0 && spacing > 0 && range) {
-          const shift = px / spacing;
-          ts.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
-          update(lastX, lastY);
-        }
+        const t =
+          x < PAN_EDGE
+            ? -Math.min(1, (PAN_EDGE - x) / PAN_EDGE)
+            : x > right - PAN_EDGE
+              ? Math.min(1, (x - (right - PAN_EDGE)) / PAN_EDGE)
+              : 0;
+        // smoothstep：边缘区两端斜率为 0，进出边缘区和到边时不会突变。
+        const a = Math.abs(t);
+        target = Math.sign(t) * a * a * (3 - 2 * a) * PAN_MAX;
+      }
+      const k = 1 - Math.exp(-dtMs / PAN_RAMP_MS);
+      panSpeed += (target - panSpeed) * k;
+      if (target === 0 && Math.abs(panSpeed) < 0.02) {
+        panSpeed = 0;
+      }
+      const spacing = ts?.options().barSpacing ?? 0;
+      const range = ts?.getVisibleLogicalRange() ?? null;
+      if (ts && panSpeed !== 0 && spacing > 0 && range) {
+        const shift = (panSpeed * (dtMs / 16.67)) / spacing;
+        ts.setVisibleLogicalRange({ from: range.from + shift, to: range.to + shift });
+        update(lastX, lastY);
       }
       panFrame = requestAnimationFrame(pan);
     };

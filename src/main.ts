@@ -1279,7 +1279,8 @@ function createPaneChart(index: number, symbol: string): PaneChart {
       horzLines: { color: 'rgba(255, 255, 255, 0.04)' },
     },
     rightPriceScale: { borderColor: '#1c2942', minimumWidth: 62 },
-    timeScale: { borderColor: '#1c2942', timeVisible: true, secondsVisible: false, rightOffset: 5 },
+    // 允许极小柱间距：A 股 5 分钟约 6 万根，默认最小柱间距会让 fitContent 和最大缩小只能看到最近约 2 个月。
+    timeScale: { borderColor: '#1c2942', timeVisible: true, secondsVisible: false, rightOffset: 5, minBarSpacing: 0.001 },
     crosshair: { mode: crosshairMode() },
   });
   const candles = chart.addSeries(CandlestickSeries, {
@@ -1958,25 +1959,29 @@ function render(): void {
 
 let lastVisibleKey = '';
 
-/** 把当前图表里可见的加密代码告诉主进程，主进程只订阅这些代码。 */
+/** 把当前图表里可见的代码和周期告诉主进程：只订阅这些代码，只在 5 分钟图可见时回填 5 分钟历史。 */
 function syncVisibleSymbols(): void {
   const market = state?.activeMarket ?? '';
-  const symbols: string[] = [];
+  const visiblePanes: Array<{ symbol: string; timeframe: string }> = [];
   if (market === 'crypto' || market === 'cn') {
     const count = layoutDef().count;
     for (let i = 0; i < count; i += 1) {
       const symbol = panes[i]?.symbol;
-      if (symbol && !symbols.includes(symbol)) {
-        symbols.push(symbol);
+      if (!symbol) {
+        continue;
+      }
+      const timeframe = market === 'cn' ? paneTimeframe(SLOTS[i]) : '';
+      if (!visiblePanes.some((pane) => pane.symbol === symbol && pane.timeframe === timeframe)) {
+        visiblePanes.push({ symbol, timeframe });
       }
     }
   }
-  const key = `${market}|${symbols.join(',')}`;
+  const key = `${market}|${visiblePanes.map((pane) => `${pane.symbol}:${pane.timeframe}`).join(',')}`;
   if (key === lastVisibleKey) {
     return;
   }
   lastVisibleKey = key;
-  void window.kchart.setVisibleSymbols(symbols);
+  void window.kchart.setVisiblePanes(visiblePanes);
 }
 
 function selectPane(index: number): void {

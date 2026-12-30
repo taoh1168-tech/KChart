@@ -62,7 +62,7 @@ interface KChartBridge {
   removeSymbol(symbol: string): Promise<KChartResult>;
   getBars(symbol: string, timeframe: string): Promise<BarsResult>;
   reconnectProvider(): Promise<KChartResult>;
-  setVisibleSymbols(symbols: string[]): Promise<void>;
+  setVisiblePanes(panes: Array<{ symbol: string; timeframe: string }>): Promise<void>;
   aiStatus(): Promise<AiStatusResult>;
   translatePine(pine: string): Promise<AiTranslateResult>;
   onBar(callback: (payload: BarEvent) => void): () => void;

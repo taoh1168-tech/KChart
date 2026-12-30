@@ -25,7 +25,8 @@ contextBridge.exposeInMainWorld('kchart', {
   removeSymbol: (symbol: string) => ipcRenderer.invoke('kchart:remove-symbol', symbol),
   getBars: (symbol: string, timeframe: string) => ipcRenderer.invoke('kchart:get-bars', symbol, timeframe),
   reconnectProvider: () => ipcRenderer.invoke('kchart:provider-reconnect'),
-  setVisibleSymbols: (symbols: string[]) => ipcRenderer.invoke('kchart:set-visible-symbols', symbols),
+  setVisiblePanes: (panes: Array<{ symbol: string; timeframe: string }>) =>
+    ipcRenderer.invoke('kchart:set-visible-panes', panes),
   aiStatus: () => ipcRenderer.invoke('kchart:ai-status'),
   translatePine: (pine: string) => ipcRenderer.invoke('kchart:ai-translate', pine),
   onBar: (callback: (payload: { symbol: string; bar: BarPayload }) => void) => subscribe('kchart:bar', callback),

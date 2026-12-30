@@ -274,13 +274,14 @@ export class CnMarketData {
   private windowVisible = true;
   private symbols: string[] = [];
   private visibleSymbols: string[] = [];
+  private visibleFiveMin: string[] = [];
   private live = new Map<string, LiveBar>();
 
   private pollTimer: NodeJS.Timeout | null = null;
   private polling = false;
   private notice = '';
 
-  private queue: Array<{ symbol: string; includeDaily: boolean }> = [];
+  private queue: Array<{ symbol: string; includeDaily: boolean; include5m: boolean }> = [];
   private historyBusy = false;
   private minuteFetchedAt = new Map<string, number>();
   private fiveMinFetchedAt = new Map<string, number>();
@@ -314,13 +315,16 @@ export class CnMarketData {
     if (!this.active) {
       return;
     }
-    // 保留当前可见代码重新连接：界面代码列表没变时不会再发一次可见代码。
-    const visible = this.visibleSymbols;
+    // 保留当前可见代码和周期重新连接：界面列表没变时不会再发一次可见代码。
+    const panes = this.visibleSymbols.map((symbol) => ({
+      symbol,
+      timeframe: this.visibleFiveMin.includes(symbol) ? '5m' : '',
+    }));
     const windowVisible = this.windowVisible;
     this.stop();
     this.start();
     this.windowVisible = windowVisible;
-    this.setVisibleSymbols(visible);
+    this.setVisiblePanes(panes);
   }
 
   start(): void {
@@ -331,6 +335,7 @@ export class CnMarketData {
     this.windowVisible = true;
     this.notice = '';
     this.visibleSymbols = [];
+    this.visibleFiveMin = [];
     this.live.clear();
     this.queue = [];
     this.historyBusy = false;
@@ -339,7 +344,7 @@ export class CnMarketData {
     this.lastCloseBackfillDate = '';
     this.stopPolling();
     this.symbols = this.readSymbols();
-    // 不直接轮询自选：等界面报告当前图表里可见的代码（见 setVisibleSymbols）。
+    // 不直接轮询自选：等界面报告当前图表里可见的代码和周期（见 setVisiblePanes）。
     this.setBase('idle', '等待图表显示代码', '');
     void this.refreshNames();
     // 每次启动回填自选全部代码最近 5 个交易日的 1 分钟 K 线；已有数据不会重复写入。
@@ -359,6 +364,7 @@ export class CnMarketData {
     this.active = false;
     this.symbols = [];
     this.visibleSymbols = [];
+    this.visibleFiveMin = [];
     this.live.clear();
     this.queue = [];
     this.minuteFetchedAt.clear();
@@ -373,27 +379,35 @@ export class CnMarketData {
     this.setBase('idle', 'A 股行情已停止', '');
   }
 
-  /** 界面报告当前图表里可见的代码；只轮询和订阅这些代码。 */
-  setVisibleSymbols(raw: string[]): void {
+  /** 界面报告当前图表里可见的代码和周期；只轮询这些代码，只在 5 分钟图可见时回填 5 分钟历史。 */
+  setVisiblePanes(raw: Array<{ symbol: string; timeframe: string }>): void {
     if (!this.active) {
       return;
     }
     this.symbols = this.readSymbols();
     const wanted: string[] = [];
+    const fiveMin: string[] = [];
     for (const item of raw) {
-      const symbol = item.trim().toUpperCase();
-      if (!SYMBOL_PATTERN.test(symbol) || !this.symbols.includes(symbol) || wanted.includes(symbol)) {
+      const symbol = String(item?.symbol ?? '').trim().toUpperCase();
+      const timeframe = String(item?.timeframe ?? '');
+      if (!SYMBOL_PATTERN.test(symbol) || !this.symbols.includes(symbol)) {
         continue;
       }
-      wanted.push(symbol);
+      if (!wanted.includes(symbol)) {
+        wanted.push(symbol);
+      }
+      if (timeframe === '5m' && !fiveMin.includes(symbol)) {
+        fiveMin.push(symbol);
+      }
     }
     this.visibleSymbols = wanted.slice(0, MAX_POLL_SYMBOLS);
+    this.visibleFiveMin = fiveMin.filter((symbol) => this.visibleSymbols.includes(symbol));
     for (const symbol of this.live.keys()) {
       if (!this.visibleSymbols.includes(symbol)) {
         this.live.delete(symbol);
       }
     }
-    this.enqueueHistory(this.visibleSymbols);
+    this.enqueueHistory(this.visibleSymbols, true, this.visibleFiveMin);
     this.reconcile();
   }
 
@@ -403,6 +417,9 @@ export class CnMarketData {
       return;
     }
     this.windowVisible = visible;
+    if (visible && this.visibleFiveMin.length > 0) {
+      this.enqueueHistory(this.visibleFiveMin, false, this.visibleFiveMin);
+    }
     this.reconcile();
   }
 
@@ -421,6 +438,7 @@ export class CnMarketData {
     }
     this.symbols = this.readSymbols();
     this.visibleSymbols = this.visibleSymbols.filter((item) => item !== symbol);
+    this.visibleFiveMin = this.visibleFiveMin.filter((item) => item !== symbol);
     this.queue = this.queue.filter((item) => item.symbol !== symbol);
     this.minuteFetchedAt.delete(symbol);
     this.fiveMinFetchedAt.delete(symbol);
@@ -768,20 +786,24 @@ export class CnMarketData {
 
   /* ---------- 东财历史回填 ---------- */
 
-  private enqueueHistory(symbols: string[], includeDaily = true): void {
+  private enqueueHistory(symbols: string[], includeDaily = true, fiveMinSymbols: string[] = []): void {
     const pending = new Map(this.queue.map((item) => [item.symbol, item]));
     for (const symbol of symbols) {
       if (!this.symbols.includes(symbol)) {
         continue;
       }
+      const include5m = fiveMinSymbols.includes(symbol);
       const existing = pending.get(symbol);
       if (existing) {
         if (includeDaily) {
           existing.includeDaily = true;
         }
+        if (include5m) {
+          existing.include5m = true;
+        }
         continue;
       }
-      const item = { symbol, includeDaily };
+      const item = { symbol, includeDaily, include5m };
       this.queue.push(item);
       pending.set(symbol, item);
     }
@@ -815,7 +837,7 @@ export class CnMarketData {
         if (!item || !this.symbols.includes(item.symbol)) {
           continue;
         }
-        await this.fetchHistory(item.symbol, item.includeDaily);
+        await this.fetchHistory(item.symbol, item.includeDaily, item.include5m);
         if (this.queue.length > 0) {
           await sleep(150);
         }
@@ -828,7 +850,7 @@ export class CnMarketData {
     }
   }
 
-  private async fetchHistory(symbol: string, includeDaily = true, include5m = includeDaily): Promise<void> {
+  private async fetchHistory(symbol: string, includeDaily = true, include5m = false): Promise<void> {
     let minuteAdded = false;
     let dailyAdded = false;
     let fiveMinAdded = false;
@@ -866,7 +888,7 @@ export class CnMarketData {
     if (!this.active) {
       return;
     }
-    if (include5m) {
+    if (include5m && this.windowVisible) {
       const last5 = this.fiveMinFetchedAt.get(symbol) ?? 0;
       if (now - last5 >= FIVE_MIN_REFRESH_MS) {
         this.fiveMinFetchedAt.set(symbol, now);

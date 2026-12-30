@@ -120,15 +120,22 @@ function registerIpc(): void {
       return next;
     }),
   );
-  ipcMain.handle('kchart:set-visible-symbols', (_event, symbols: unknown) => {
-    const list = Array.isArray(symbols)
-      ? symbols.filter((item): item is string => typeof item === 'string').slice(0, 50)
-      : [];
+  ipcMain.handle('kchart:set-visible-panes', (_event, panes: unknown) => {
+    const list: Array<{ symbol: string; timeframe: string }> = [];
+    if (Array.isArray(panes)) {
+      for (const item of panes.slice(0, 50)) {
+        const pane = (item ?? {}) as { symbol?: unknown; timeframe?: unknown };
+        if (typeof pane.symbol === 'string' && typeof pane.timeframe === 'string') {
+          list.push({ symbol: pane.symbol, timeframe: pane.timeframe });
+        }
+      }
+    }
+    const symbols = [...new Set(list.map((pane) => pane.symbol))];
     const market = getStore().state().activeMarket;
     if (market === 'crypto') {
-      cryptoMarket?.setVisibleSymbols(list);
+      cryptoMarket?.setVisibleSymbols(symbols);
     } else if (market === 'cn') {
-      cnMarket?.setVisibleSymbols(list);
+      cnMarket?.setVisiblePanes(list);
     }
   });
   ipcMain.handle('kchart:provider-reconnect', () =>

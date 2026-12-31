@@ -1145,6 +1145,30 @@ function easternDayOf(time: number): { key: string; start: number } {
   };
 }
 
+/** 加密日线按 UTC 自然日分组（交易所日线以 UTC 00:00 开盘）。 */
+function utcDayOf(time: number): { key: string; start: number } {
+  const start = Math.floor(time / 86400) * 86400;
+  return { key: String(start), start };
+}
+
+function aggregateUtcDailyBars(bars: BarRow[]): BarRow[] {
+  const out: BarRow[] = [];
+  for (const bar of bars) {
+    const bucket = Math.floor(bar.time / 86400) * 86400;
+    const last = out[out.length - 1];
+    if (last && last.time === bucket) {
+      last.high = Math.max(last.high, bar.high);
+      last.low = Math.min(last.low, bar.low);
+      last.close = bar.close;
+      last.volume += bar.volume;
+      last.source = bar.source;
+    } else {
+      out.push({ ...bar, time: bucket });
+    }
+  }
+  return out;
+}
+
 function aggregateBars(bars: BarRow[], tf: string): BarRow[] {
   const size = TF_SECONDS[tf] ?? 60;
   if (size === 60) {
@@ -1322,7 +1346,7 @@ function createPaneChart(index: number, symbol: string): PaneChart {
 }
 
 function paneUsesDailyHistory(tf: string): boolean {
-  return state?.activeMarket === 'cn' && tf === '1D';
+  return state !== null && tf === '1D';
 }
 
 function paneUsesCn5m(tf: string): boolean {
@@ -1342,7 +1366,8 @@ function applyChartData(index: number, symbol: string): void {
       ? mergeCn5mBars(fiveMinCache.get(symbol) ?? [], aggregateCn5mFromMinutes(barsCache.get(symbol) ?? []))
       : barsCache.get(symbol) ?? [];
   chartState.renderedTf = tf;
-  const bars = cn5m ? raw : aggregateBars(raw, tf);
+  const bars =
+    cn5m || (tf === '1D' && state?.activeMarket === 'crypto') ? raw : aggregateBars(raw, tf);
   paneBars[index] = bars;
   if (bars.length === 0) {
     chartState.status = 'empty';
@@ -1372,6 +1397,53 @@ function fitPaneChart(index: number): void {
   chartState.chart.timeScale().fitContent();
 }
 
+/** 同时读取主周期和 1 分钟历史：5 分钟两者都必须成功；美股 / 加密日线的 1 分钟历史可缺省。 */
+function requestPaneWithMinute(
+  index: number,
+  symbol: string,
+  token: number,
+  primaryTf: string,
+  primaryCache: Map<string, BarRow[]>,
+  requireMinute: boolean,
+): void {
+  Promise.all([window.kchart.getBars(symbol, primaryTf), window.kchart.getBars(symbol, '1m')])
+    .then(([primaryResult, oneResult]) => {
+      if (loadTokens[index] !== token) {
+        return;
+      }
+      const current = paneCharts[index];
+      if (!current || current.symbol !== symbol) {
+        return;
+      }
+      if (!primaryResult.ok || (requireMinute && !oneResult.ok)) {
+        if (current.status !== 'ready') {
+          current.status = 'error';
+          current.error = !primaryResult.ok ? primaryResult.error : !oneResult.ok ? oneResult.error : '';
+          renderPanes();
+        }
+        return;
+      }
+      primaryCache.set(symbol, primaryResult.bars);
+      if (oneResult.ok) {
+        barsCache.set(symbol, oneResult.bars);
+      }
+      applyChartData(index, symbol);
+      renderPanes();
+    })
+    .catch((error: unknown) => {
+      if (loadTokens[index] !== token) {
+        return;
+      }
+      const current = paneCharts[index];
+      if (!current || current.symbol !== symbol) {
+        return;
+      }
+      current.status = 'error';
+      current.error = error instanceof Error ? error.message : String(error);
+      renderPanes();
+    });
+}
+
 function requestPaneBars(index: number, symbol: string, showLoading: boolean): void {
   const chartState = paneCharts[index];
   if (!chartState || chartState.symbol !== symbol) {
@@ -1384,42 +1456,14 @@ function requestPaneBars(index: number, symbol: string, showLoading: boolean): v
     chartState.error = '';
   }
   const viewTf = paneTimeframe(SLOTS[index]);
+  if (paneUsesDailyHistory(viewTf) && (state?.activeMarket === 'us' || state?.activeMarket === 'crypto')) {
+    // 美股 / 加密日线：同时取 1 分钟历史，实时 1 分钟数据更新时用它同步最新一根日线。
+    requestPaneWithMinute(index, symbol, token, '1D', dailyCache, false);
+    return;
+  }
   if (paneUsesCn5m(viewTf)) {
     // A 股 5 分钟：长期历史取 5m（Baostock + 东财），同时取 1m 用于腾讯实时和最近 5 日合成。
-    Promise.all([window.kchart.getBars(symbol, '5m'), window.kchart.getBars(symbol, '1m')])
-      .then(([fiveResult, oneResult]) => {
-        if (loadTokens[index] !== token) {
-          return;
-        }
-        const current = paneCharts[index];
-        if (!current || current.symbol !== symbol) {
-          return;
-        }
-        if (!fiveResult.ok || !oneResult.ok) {
-          if (current.status !== 'ready') {
-            current.status = 'error';
-            current.error = !fiveResult.ok ? fiveResult.error : !oneResult.ok ? oneResult.error : '';
-            renderPanes();
-          }
-          return;
-        }
-        fiveMinCache.set(symbol, fiveResult.bars);
-        barsCache.set(symbol, oneResult.bars);
-        applyChartData(index, symbol);
-        renderPanes();
-      })
-      .catch((error: unknown) => {
-        if (loadTokens[index] !== token) {
-          return;
-        }
-        const current = paneCharts[index];
-        if (!current || current.symbol !== symbol) {
-          return;
-        }
-        current.status = 'error';
-        current.error = error instanceof Error ? error.message : String(error);
-        renderPanes();
-      });
+    requestPaneWithMinute(index, symbol, token, '5m', fiveMinCache, true);
     return;
   }
   const fetchTf = paneUsesDailyHistory(viewTf) ? '1D' : '1m';
@@ -1760,8 +1804,56 @@ function handleLiveBar(payload: BarEvent): void {
       continue;
     }
     const liveTf = paneTimeframe(SLOTS[i]);
-    // A 股日线用东财日线历史，不用 1 分钟数据重算。
+    // 美股 / 加密日线：用实时 1 分钟数据重算当日日线并更新最后一根；A 股日线仍只用东财日线历史。
     if (paneUsesDailyHistory(liveTf)) {
+      const market = state?.activeMarket;
+      if (market !== 'us' && market !== 'crypto') {
+        continue;
+      }
+      const dayOf = market === 'crypto' ? utcDayOf : easternDayOf;
+      const liveDay = dayOf(bar.time);
+      const liveDaily =
+        market === 'crypto'
+          ? aggregateUtcDailyBars(cached).find((item) => item.time === liveDay.start)
+          : aggregateBars(cached, '1D').find((item) => item.time === liveDay.start);
+      if (!liveDaily) {
+        continue;
+      }
+      const stored = dailyCache.get(symbol);
+      if (stored) {
+        const storedIndex = stored.findIndex((item) => dayOf(item.time).key === liveDay.key);
+        // 美股历史日线时间戳在盘中（约 05:00 UTC），不能用 UTC 零点覆盖，否则会被美东分组算到前一天。
+        const storedBar =
+          market === 'crypto' ? liveDaily : { ...liveDaily, time: liveDay.start + 12 * 3600 };
+        if (storedIndex >= 0) {
+          stored[storedIndex] = { ...stored[storedIndex], ...storedBar, time: stored[storedIndex].time };
+        } else {
+          stored.push(storedBar);
+        }
+        stored.sort((a, b) => a.time - b.time);
+        dailyCache.set(symbol, stored);
+      }
+      const paneList = paneBars[i];
+      const paneLast = paneList[paneList.length - 1];
+      if (!paneLast) {
+        continue;
+      }
+      if (liveDaily.time === paneLast.time) {
+        paneList[paneList.length - 1] = liveDaily;
+      } else if (liveDaily.time > paneLast.time) {
+        paneList.push(liveDaily);
+      } else {
+        const paneIndex = paneList.findIndex((item) => item.time === liveDaily.time);
+        if (paneIndex < 0) {
+          continue;
+        }
+        paneList[paneIndex] = liveDaily;
+      }
+      chartState.candles.update(candlePoint(liveDaily));
+      chartState.volume.update(volumePoint(liveDaily));
+      chartState.indicators.sync(prefs.indicators, paneList);
+      chartState.lastSource = liveDaily.source;
+      touched = true;
       continue;
     }
     const bars = paneUsesCn5m(liveTf) ? aggregateCn5mFromMinutes(cached) : aggregateBars(cached, liveTf);

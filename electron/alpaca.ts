@@ -74,6 +74,7 @@ export class AlpacaRest {
     feed: AlpacaFeed,
     start: Date,
     end: Date,
+    timeframe: '1Min' | '1Day' = '1Min',
   ): Promise<Map<string, AlpacaBar[]>> {
     const result = new Map<string, AlpacaBar[]>();
     if (symbols.length === 0) {
@@ -83,7 +84,7 @@ export class AlpacaRest {
     for (let page = 0; page < 50; page += 1) {
       const params = new URLSearchParams({
         symbols: symbols.join(','),
-        timeframe: '1Min',
+        timeframe,
         start: start.toISOString(),
         end: end.toISOString(),
         limit: '10000',

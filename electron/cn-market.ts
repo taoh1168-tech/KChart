@@ -347,13 +347,13 @@ export class CnMarketData {
     // 不直接轮询自选：等界面报告当前图表里可见的代码和周期（见 setVisiblePanes）。
     this.setBase('idle', '等待图表显示代码', '');
     void this.refreshNames();
-    // 每次启动回填自选全部代码最近 5 个交易日的 1 分钟 K 线；已有数据不会重复写入。
+    // 每次启动回填自选全部代码的历史：最近 5 个交易日的 1 分钟 K 线和日线；已有数据不会重复写入。
     const now = Date.now();
     if (isAfterSessionClose(now)) {
       // 启动时已经回填过，今天收盘后不再重复触发。
       this.lastCloseBackfillDate = beijingClock(now).dateKey;
     }
-    this.enqueueHistory(this.symbols, false);
+    this.enqueueHistory(this.symbols, true);
     this.closeTimer = setInterval(() => this.checkCloseBackfill(), CLOSE_BACKFILL_CHECK_MS);
   }
 
@@ -423,11 +423,13 @@ export class CnMarketData {
     this.reconcile();
   }
 
-  onSymbolAdded(_symbol: string): void {
+  onSymbolAdded(symbol: string): void {
     if (!this.active) {
       return;
     }
     this.symbols = this.readSymbols();
+    // 新加入自选的代码立即回填 1 分钟和日线历史，不必等到它显示在图表里。
+    this.enqueueHistory([symbol], true);
     this.reconcile();
     void this.refreshNames();
   }
@@ -812,7 +814,7 @@ export class CnMarketData {
     }
   }
 
-  /** 工作日收盘后（北京时间 15:05 起）回填自选全部代码最近 5 日的 1 分钟 K 线，每天一次。 */
+  /** 工作日收盘后（北京时间 15:05 起）回填自选全部代码最近 5 日的 1 分钟 K 线和日线，每天一次。 */
   private checkCloseBackfill(): void {
     if (!this.active) {
       return;
@@ -826,7 +828,7 @@ export class CnMarketData {
     this.symbols = this.readSymbols();
     // 收盘回填必须取到收盘后的最新 5 日数据：清掉 10 分钟去重记录，启动或可见代码刚取过也再取一次。
     this.minuteFetchedAt.clear();
-    this.enqueueHistory(this.symbols, false);
+    this.enqueueHistory(this.symbols, true);
   }
 
   private async runHistory(): Promise<void> {

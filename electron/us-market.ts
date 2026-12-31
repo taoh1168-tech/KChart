@@ -30,6 +30,8 @@ export const MARKET_CHANNELS = {
 } as const;
 
 const BACKFILL_DAYS = 7;
+const DAILY_BACKFILL_DAYS = 5 * 365;
+const DAILY_BACKFILL_RETRY_MS = 10 * 60 * 1000;
 const SIP_LAG_MS = 16 * 60 * 1000;
 const RECONNECT_MAX_MS = 30_000;
 const BACKFILL_RETRY_MS = 30_000;
@@ -177,6 +179,10 @@ export class UsMarketData {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private backfillRetryTimer: NodeJS.Timeout | null = null;
   private failedBackfill = new Set<string>();
+  private dailyFailed = new Set<string>();
+  private dailyRetryTimer: NodeJS.Timeout | null = null;
+  private dailyBusy = false;
+  private dailyNotice = '';
   private queue: string[] = [];
   private backfilling = false;
   private notice = '';
@@ -245,6 +251,10 @@ export class UsMarketData {
     this.backfilling = false;
     this.notice = '';
     this.failedBackfill.clear();
+    this.dailyFailed.clear();
+    this.dailyNotice = '';
+    this.dailyBusy = false;
+    this.clearDailyRetry();
     this.subscribed.clear();
     this.clearBackfillRetry();
     this.tiingoQueue = [];
@@ -338,6 +348,10 @@ export class UsMarketData {
     this.queue = [];
     this.notice = '';
     this.failedBackfill.clear();
+    this.dailyFailed.clear();
+    this.dailyNotice = '';
+    this.dailyBusy = false;
+    this.clearDailyRetry();
     this.subscribed.clear();
     this.clearBackfillRetry();
     this.tiingoQueue = [];
@@ -399,6 +413,11 @@ export class UsMarketData {
     this.tiingoQueue = this.tiingoQueue.filter((item) => item !== symbol);
     this.massiveQueue = this.massiveQueue.filter((item) => item !== symbol);
     this.failedBackfill.delete(symbol);
+    this.dailyFailed.delete(symbol);
+    if (this.dailyFailed.size === 0) {
+      this.dailyNotice = '';
+      this.clearDailyRetry();
+    }
     if (this.ws && this.authenticated) {
       if (this.subscribed.has(symbol)) {
         this.send({ action: 'unsubscribe', bars: [symbol] });
@@ -452,6 +471,9 @@ export class UsMarketData {
     }
     if (this.notice) {
       hints.push(this.notice);
+    }
+    if (this.dailyNotice) {
+      hints.push(this.dailyNotice);
     }
     if (this.tiingoNotice) {
       hints.push(this.tiingoNotice);
@@ -801,6 +823,13 @@ export class UsMarketData {
     if (!this.active) {
       return;
     }
+    // 日线失败只单独记录和稍后重试，不影响已经成功的 1 分钟回填，也不触发整批 30 秒重试。
+    const dailyStart = new Date(end.getTime() - DAILY_BACKFILL_DAYS * 24 * 60 * 60 * 1000);
+    const dailyResult = await this.fetchAndSaveDaily(rest, symbols, dailyStart);
+    if (!this.active) {
+      return;
+    }
+    this.applyDailyResult(symbols, dailyResult.savedSymbols, dailyResult.error);
     if (firstError) {
       for (const symbol of symbols) {
         this.failedBackfill.add(symbol);
@@ -817,6 +846,132 @@ export class UsMarketData {
       if (this.notice) {
         this.notice = '';
         this.publishStatus();
+      }
+    }
+  }
+
+  /** 拉取并保存日线；SIP 失败或缺少某些代码时，用 IEX 补缺。 */
+  private async fetchAndSaveDaily(
+    rest: AlpacaRest,
+    symbols: string[],
+    start: Date,
+  ): Promise<{ savedSymbols: string[]; error: unknown }> {
+    let remaining = symbols;
+    let lastError: unknown = null;
+    const saved = new Set<string>();
+    for (const [feed, source] of [
+      ['sip', SOURCE_SIP],
+      ['iex', SOURCE_IEX],
+    ] as const) {
+      if (remaining.length === 0) {
+        break;
+      }
+      try {
+        const daily = await rest.fetchBars(remaining, feed, start, new Date(), '1Day');
+        if (!this.active) {
+          return { savedSymbols: [], error: null };
+        }
+        if (daily.size > 0) {
+          this.saveBars(daily, remaining, source, false, '1D');
+          for (const symbol of remaining) {
+            if ((daily.get(symbol)?.length ?? 0) > 0) {
+              saved.add(symbol);
+            }
+          }
+          remaining = remaining.filter((symbol) => !saved.has(symbol));
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    return { savedSymbols: symbols.filter((symbol) => saved.has(symbol)), error: lastError };
+  }
+
+  /** 日线结果单独处理：成功清掉对应失败记录；失败单独提示并安排稍后只重试日线。 */
+  private applyDailyResult(symbols: string[], savedSymbols: string[], error: unknown): void {
+    const saved = new Set(savedSymbols);
+    for (const symbol of saved) {
+      this.dailyFailed.delete(symbol);
+    }
+    for (const symbol of symbols) {
+      if (!saved.has(symbol)) {
+        this.dailyFailed.add(symbol);
+      }
+    }
+    if (this.dailyFailed.size > 0) {
+      const failed = [...this.dailyFailed];
+      const detail = error ? errorText(error) : '接口没有返回日线数据';
+      const names = failed.slice(0, 3).join('、') + (failed.length > 3 ? ` 等 ${failed.length} 个代码` : '');
+      this.dailyNotice = `美股日线历史回填失败（${names}）：${detail}。1 分钟历史不受影响，稍后会自动重试日线。`;
+      this.scheduleDailyRetry();
+      this.publishStatus();
+      return;
+    }
+    this.clearDailyRetry();
+    if (this.dailyNotice) {
+      this.dailyNotice = '';
+      this.publishStatus();
+    }
+  }
+
+  private scheduleDailyRetry(): void {
+    if (!this.active || this.dailyRetryTimer) {
+      return;
+    }
+    this.dailyRetryTimer = setTimeout(() => {
+      this.dailyRetryTimer = null;
+      if (!this.active) {
+        return;
+      }
+      void this.retryDailyFailed();
+    }, DAILY_BACKFILL_RETRY_MS);
+  }
+
+  private clearDailyRetry(): void {
+    if (this.dailyRetryTimer) {
+      clearTimeout(this.dailyRetryTimer);
+      this.dailyRetryTimer = null;
+    }
+  }
+
+  /** 只重试失败的日线，不重新拉取 1 分钟历史。 */
+  private async retryDailyFailed(): Promise<void> {
+    const rest = this.rest;
+    if (!rest || !this.active) {
+      return;
+    }
+    if (this.dailyBusy) {
+      this.scheduleDailyRetry();
+      return;
+    }
+    this.symbols = this.readSymbols();
+    const symbols = this.symbols.filter((symbol) => this.dailyFailed.has(symbol));
+    if (symbols.length === 0) {
+      this.dailyFailed.clear();
+      if (this.dailyNotice) {
+        this.dailyNotice = '';
+        this.publishStatus();
+      }
+      return;
+    }
+    this.dailyBusy = true;
+    try {
+      const start = new Date(Date.now() - DAILY_BACKFILL_DAYS * 24 * 60 * 60 * 1000);
+      for (let i = 0; i < symbols.length; i += MAX_STREAM_SYMBOLS) {
+        if (!this.active) {
+          return;
+        }
+        const batch = symbols.slice(i, i + MAX_STREAM_SYMBOLS);
+        const result = await this.fetchAndSaveDaily(rest, batch, start);
+        if (!this.active) {
+          return;
+        }
+        this.applyDailyResult(batch, result.savedSymbols, result.error);
+      }
+    } finally {
+      this.dailyBusy = false;
+      if (this.active && this.dailyFailed.size > 0 && !this.dailyRetryTimer) {
+        this.scheduleDailyRetry();
       }
     }
   }
@@ -867,7 +1022,13 @@ export class UsMarketData {
     }
   }
 
-  private saveBars(map: Map<string, AlpacaBar[]>, requested: string[], source: string, recent = false): void {
+  private saveBars(
+    map: Map<string, AlpacaBar[]>,
+    requested: string[],
+    source: string,
+    recent = false,
+    timeframe = '1m',
+  ): void {
     const inputs: BarInput[] = [];
     for (const [symbol, bars] of map) {
       if (!this.symbols.includes(symbol)) {
@@ -880,7 +1041,7 @@ export class UsMarketData {
         }
         inputs.push({
           symbol,
-          timeframe: '1m',
+          timeframe,
           ts: Math.floor(time / 1000),
           open: bar.o,
           high: bar.h,

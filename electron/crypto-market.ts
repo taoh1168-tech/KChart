@@ -12,6 +12,8 @@ const BYBIT_KLINES_URL = 'https://api.bybit.com/v5/market/kline';
 const HISTORY_LIMIT = 1000;
 // 每个代码至少保留的 1 分钟 K 线数量：启动后不足时向前翻页补齐。
 const TARGET_HISTORY_BARS = 5000;
+// 每个代码至少保留的日线数量（约 13 年，实际以交易所已有历史为准）。
+const TARGET_DAILY_BARS = 5000;
 const HISTORY_PAGE_GAP_MS = 250;
 const MAX_STREAM_SYMBOLS = 30;
 const RECONNECT_MAX_MS = 30_000;
@@ -149,6 +151,8 @@ export class CryptoMarketData {
     this.clearTimers();
     this.symbols = this.readSymbols();
     // 不直接订阅自选：等界面报告当前图表里可见的代码（见 setVisibleSymbols）。
+    // 但历史数据要回填自选里的全部代码，不只回填当前图表显示的代码。
+    this.enqueueHistory(this.symbols);
     this.setBase('idle', '等待图表显示代码', '');
   }
 
@@ -235,11 +239,13 @@ export class CryptoMarketData {
     this.publishStatus();
   }
 
-  onSymbolAdded(_symbol: string): void {
+  onSymbolAdded(symbol: string): void {
     if (!this.active) {
       return;
     }
     this.symbols = this.readSymbols();
+    // 新加入自选的代码立即回填历史，不必等到它显示在图表里。
+    this.enqueueHistory([symbol]);
     this.reconcile();
   }
 
@@ -608,6 +614,7 @@ export class CryptoMarketData {
 
   private async fetchHistory(symbol: string): Promise<void> {
     let binanceError: unknown = null;
+    let minuteSaved = false;
     try {
       const latest = await this.fetchBinanceHistory(symbol);
       if (!this.active) {
@@ -615,6 +622,57 @@ export class CryptoMarketData {
       }
       this.saveHistory(symbol, latest, SOURCE_BINANCE_REST);
       await this.fillOlder(symbol, SOURCE_BINANCE_REST, (s, end) => this.fetchBinanceHistory(s, end));
+      minuteSaved = true;
+    } catch (error) {
+      binanceError = error;
+    }
+    if (!this.active) {
+      return;
+    }
+    if (!minuteSaved) {
+      try {
+        const latest = await this.fetchBybitHistory(symbol);
+        if (!this.active) {
+          return;
+        }
+        this.saveHistory(symbol, latest, SOURCE_BYBIT_REST);
+        await this.fillOlder(symbol, SOURCE_BYBIT_REST, (s, end) => this.fetchBybitHistory(s, end));
+        minuteSaved = true;
+      } catch (bybitError) {
+        if (!this.active) {
+          return;
+        }
+        this.setNotice(
+          `历史 K 线获取失败（${symbol}）：Binance：${errorText(binanceError)}；Bybit：${errorText(bybitError)}`,
+        );
+      }
+    }
+    if (!this.active) {
+      return;
+    }
+    // 日线单独拉取；失败不影响已经成功的 1 分钟历史，也不覆盖 1 分钟的失败提示。
+    try {
+      await this.fetchDailyHistory(symbol);
+    } catch (dailyError) {
+      if (!this.active) {
+        return;
+      }
+      if (minuteSaved) {
+        this.setNotice(`日线历史获取失败（${symbol}）：${errorText(dailyError)}`);
+      }
+    }
+  }
+
+  /** 拉取日线历史：Binance 为主，失败时退回 Bybit，并向前翻页补齐更早的日线。 */
+  private async fetchDailyHistory(symbol: string): Promise<void> {
+    let binanceError: unknown = null;
+    try {
+      const latest = await this.fetchBinanceHistory(symbol, undefined, '1d');
+      if (!this.active) {
+        return;
+      }
+      this.saveHistory(symbol, latest, SOURCE_BINANCE_REST, true, '1D');
+      await this.fillOlderDaily(symbol, SOURCE_BINANCE_REST, (s, end) => this.fetchBinanceHistory(s, end, '1d'));
       return;
     } catch (error) {
       binanceError = error;
@@ -623,20 +681,14 @@ export class CryptoMarketData {
       return;
     }
     try {
-      const latest = await this.fetchBybitHistory(symbol);
+      const latest = await this.fetchBybitHistory(symbol, undefined, 'D');
       if (!this.active) {
         return;
       }
-      this.saveHistory(symbol, latest, SOURCE_BYBIT_REST);
-      await this.fillOlder(symbol, SOURCE_BYBIT_REST, (s, end) => this.fetchBybitHistory(s, end));
-      return;
+      this.saveHistory(symbol, latest, SOURCE_BYBIT_REST, true, '1D');
+      await this.fillOlderDaily(symbol, SOURCE_BYBIT_REST, (s, end) => this.fetchBybitHistory(s, end, 'D'));
     } catch (bybitError) {
-      if (!this.active) {
-        return;
-      }
-      this.setNotice(
-        `历史 K 线获取失败（${symbol}）：Binance：${errorText(binanceError)}；Bybit：${errorText(bybitError)}`,
-      );
+      throw new Error(`Binance：${errorText(binanceError)}；Bybit：${errorText(bybitError)}`);
     }
   }
 
@@ -646,14 +698,27 @@ export class CryptoMarketData {
     source: string,
     fetchPage: (symbol: string, endTime: number) => Promise<ParsedBar[]>,
   ): Promise<void> {
-    let stats = this.store.barStats(symbol, '1m');
+    await this.fillOlderBars(symbol, source, fetchPage, '1m', TARGET_HISTORY_BARS);
+  }
+
+  private async fillOlderDaily(
+    symbol: string,
+    source: string,
+    fetchPage: (symbol: string, endTime: number) => Promise<ParsedBar[]>,
+  ): Promise<void> {
+    await this.fillOlderBars(symbol, source, fetchPage, '1D', TARGET_DAILY_BARS);
+  }
+
+  private async fillOlderBars(
+    symbol: string,
+    source: string,
+    fetchPage: (symbol: string, endTime: number) => Promise<ParsedBar[]>,
+    timeframe: string,
+    targetBars: number,
+  ): Promise<void> {
+    let stats = this.store.barStats(symbol, timeframe);
     let added = false;
-    while (
-      this.active &&
-      this.symbols.includes(symbol) &&
-      stats.count < TARGET_HISTORY_BARS &&
-      stats.firstTs > 0
-    ) {
+    while (this.active && this.symbols.includes(symbol) && stats.count < targetBars && stats.firstTs > 0) {
       await sleep(HISTORY_PAGE_GAP_MS);
       if (!this.active) {
         return;
@@ -671,10 +736,10 @@ export class CryptoMarketData {
       if (page.length === 0) {
         break;
       }
-      if (this.saveHistory(symbol, page, source, false) > 0) {
+      if (this.saveHistory(symbol, page, source, false, timeframe) > 0) {
         added = true;
       }
-      const next = this.store.barStats(symbol, '1m');
+      const next = this.store.barStats(symbol, timeframe);
       // 页面没有让最早时间继续往前推（返回了重复数据）时停止，避免死循环。
       if (next.firstTs >= stats.firstTs) {
         break;
@@ -689,9 +754,9 @@ export class CryptoMarketData {
     }
   }
 
-  private async fetchBinanceHistory(symbol: string, endTime?: number): Promise<ParsedBar[]> {
+  private async fetchBinanceHistory(symbol: string, endTime?: number, interval = '1m'): Promise<ParsedBar[]> {
     const endPart = endTime !== undefined ? `&endTime=${Math.floor(endTime)}` : '';
-    const url = `${BINANCE_KLINES_URL}?symbol=${encodeURIComponent(symbol)}&interval=1m&limit=${HISTORY_LIMIT}${endPart}`;
+    const url = `${BINANCE_KLINES_URL}?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${HISTORY_LIMIT}${endPart}`;
     const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
@@ -713,9 +778,9 @@ export class CryptoMarketData {
     return out;
   }
 
-  private async fetchBybitHistory(symbol: string, endTime?: number): Promise<ParsedBar[]> {
+  private async fetchBybitHistory(symbol: string, endTime?: number, interval = '1'): Promise<ParsedBar[]> {
     const endPart = endTime !== undefined ? `&end=${Math.floor(endTime)}` : '';
-    const url = `${BYBIT_KLINES_URL}?category=spot&symbol=${encodeURIComponent(symbol)}&interval=1&limit=${HISTORY_LIMIT}${endPart}`;
+    const url = `${BYBIT_KLINES_URL}?category=spot&symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${HISTORY_LIMIT}${endPart}`;
     const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
@@ -743,13 +808,19 @@ export class CryptoMarketData {
     return out;
   }
 
-  private saveHistory(symbol: string, bars: ParsedBar[], source: string, notify = true): number {
+  private saveHistory(
+    symbol: string,
+    bars: ParsedBar[],
+    source: string,
+    notify = true,
+    timeframe = '1m',
+  ): number {
     if (!this.symbols.includes(symbol) || bars.length === 0) {
       return 0;
     }
     const inputs: BarInput[] = bars.map((bar) => ({
       symbol,
-      timeframe: '1m',
+      timeframe,
       ts: bar.ts,
       open: bar.open,
       high: bar.high,

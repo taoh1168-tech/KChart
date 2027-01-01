@@ -634,6 +634,35 @@ input {
   background: #0b1424;
 }
 
+/* 视窗未显示最新 K 线时右下角的“回到最新”按钮 */
+.pane-scroll-latest {
+  position: absolute;
+  right: 72px;
+  bottom: 32px;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(139, 155, 184, 0.4);
+  border-radius: 50%;
+  background: rgba(18, 30, 52, 0.9);
+  color: var(--text);
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.pane-scroll-latest[hidden] {
+  display: none;
+}
+
+.pane-scroll-latest:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(24, 40, 68, 0.95);
+}
+
 /* 多周期表格（table.new / table.cell） */
 .pane-ind-table {
   position: absolute;

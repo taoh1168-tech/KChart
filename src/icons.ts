@@ -42,6 +42,7 @@ export const UI_ICONS = {
   sidebar: svg('<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16"/>', 20, '0 0 24 24'),
   close: svg('<path d="M6 6l12 12M18 6L6 18"/>', 15, '0 0 24 24'),
   trash: svg('<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>', 15, '0 0 24 24'),
+  toLatest: svg('<path d="M5 12h13M13 6l6 6-6 6"/>', 18, '0 0 24 24'),
 };
 
 export interface ToolDef {

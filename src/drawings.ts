@@ -1179,6 +1179,15 @@ export class DrawingController {
     const series = host.getSeries();
     const container = host.getContainer();
     if (!chart || !series || !container) {
+      // 图表已销毁或视图为空时，移除旧的画线图层，避免残留标记盖在空视图上。
+      const stale = this.layers[pane];
+      if (stale) {
+        if (stale.isConnected) {
+          stale.remove();
+        }
+        this.layers[pane] = null;
+        this.lastSig[pane] = '';
+      }
       return;
     }
     const w = container.clientWidth;

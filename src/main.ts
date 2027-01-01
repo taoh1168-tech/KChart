@@ -100,12 +100,29 @@ interface PaneSymbol {
   name: string;
 }
 
+/** 视图的可见 K 线区域：from / to 是相对最后一根 K 线的逻辑位置偏移。 */
+interface PaneRange {
+  from: number;
+  to: number;
+  /** 为 true 时表示“显示全部 K 线”（左边从第 0 根开始，右边留默认偏移）。 */
+  all?: boolean;
+}
+
+/** 一个市场各自记住的内容：各视图的标的、周期、可见 K 线区域和当前视图。 */
+interface MarketWorkspace {
+  panes: Array<PaneSymbol | null>;
+  timeframes: Record<string, string>;
+  ranges: Record<string, PaneRange>;
+  activeSlot: number;
+}
+
 interface UiPrefs {
   layout: LayoutId;
   timeframes: Record<string, string>;
   sidebarOpen: boolean;
   panes: Array<PaneSymbol | null>;
   panesMarket: string | null;
+  workspaces: Record<string, MarketWorkspace>;
   drawings: Record<string, Drawing[]>;
   indicators: IndicatorConfig;
   crosshair: boolean;
@@ -130,6 +147,7 @@ interface PaneView {
   overlayEl: HTMLDivElement;
   overlayTitle: HTMLParagraphElement;
   overlaySub: HTMLParagraphElement;
+  scrollBtn: HTMLButtonElement;
 }
 
 interface PaneChart {
@@ -152,12 +170,14 @@ const DEFAULT_PREFS: UiPrefs = {
   sidebarOpen: true,
   panes: [null, null, null],
   panesMarket: null,
+  workspaces: {},
   drawings: {},
   indicators: {},
   crosshair: true,
   magnet: false,
 };
 const SAVED_SYMBOL_PATTERN = /^[A-Z0-9^][A-Z0-9.\-^=]{0,19}$/;
+const MARKET_ID_PATTERN = /^[a-z0-9_-]{1,24}$/;
 
 function validTimeframe(value: unknown): string | null {
   return typeof value === 'string' && TIMEFRAMES.some((item) => item.id === value) ? value : null;
@@ -219,11 +239,72 @@ function parseIndicatorConfig(value: unknown, customs: CustomIndicator[]): Indic
   return out;
 }
 
+function defaultTimeframes(): Record<string, string> {
+  return { ...DEFAULT_PREFS.timeframes };
+}
+
+function parsePaneRange(value: unknown): PaneRange | null {
+  if (!value || typeof value !== 'object') {
+    return null;
+  }
+  const raw = value as { from?: unknown; to?: unknown; all?: unknown };
+  if (raw.all === true) {
+    return { from: 0, to: 5, all: true };
+  }
+  const from = typeof raw.from === 'number' && Number.isFinite(raw.from) ? raw.from : NaN;
+  const to = typeof raw.to === 'number' && Number.isFinite(raw.to) ? raw.to : NaN;
+  if (!Number.isFinite(from) || !Number.isFinite(to)) {
+    return null;
+  }
+  if (to - from < 2 || Math.abs(from) > 1e7 || Math.abs(to) > 1e7) {
+    return null;
+  }
+  return { from, to };
+}
+
+function parseWorkspaces(value: unknown): Record<string, MarketWorkspace> {
+  const out: Record<string, MarketWorkspace> = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return out;
+  }
+  for (const [market, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (!MARKET_ID_PATTERN.test(market) || !entry || typeof entry !== 'object') {
+      continue;
+    }
+    const raw = entry as { panes?: unknown; timeframes?: unknown; ranges?: unknown; activeSlot?: unknown };
+    const panes = parseSavedPanes(raw.panes);
+    const savedTf = raw.timeframes && typeof raw.timeframes === 'object' ? raw.timeframes : {};
+    const timeframes: Record<string, string> = {};
+    for (const slot of SLOTS) {
+      timeframes[slot] = validTimeframe((savedTf as Record<string, unknown>)[slot]) ?? DEFAULT_PREFS.timeframes.a;
+    }
+    const ranges: Record<string, PaneRange> = {};
+    if (raw.ranges && typeof raw.ranges === 'object' && !Array.isArray(raw.ranges)) {
+      let count = 0;
+      for (const [key, item] of Object.entries(raw.ranges as Record<string, unknown>)) {
+        if (count >= 300) {
+          break;
+        }
+        const range = parsePaneRange(item);
+        if (range && key.length <= 80) {
+          ranges[key] = range;
+          count += 1;
+        }
+      }
+    }
+    const slotRaw = typeof raw.activeSlot === 'number' && Number.isFinite(raw.activeSlot) ? Math.trunc(raw.activeSlot) : 0;
+    const activeSlot = Math.min(Math.max(0, slotRaw), SLOTS.length - 1);
+    out[market] = { panes, timeframes, ranges, activeSlot };
+  }
+  return out;
+}
+
 function defaultPrefs(): UiPrefs {
   return {
     ...DEFAULT_PREFS,
-    timeframes: { ...DEFAULT_PREFS.timeframes },
+    timeframes: defaultTimeframes(),
     panes: [null, null, null],
+    workspaces: {},
     drawings: {},
     indicators: {},
   };
@@ -245,13 +326,38 @@ function loadPrefs(): UiPrefs {
       timeframes[slot] = validTimeframe((saved as Record<string, unknown>)[slot]) ?? legacy;
     }
     const sidebarOpen = typeof parsed.sidebarOpen === 'boolean' ? parsed.sidebarOpen : DEFAULT_PREFS.sidebarOpen;
-    const panes = parseSavedPanes(parsed.panes);
-    const panesMarket = typeof parsed.panesMarket === 'string' ? parsed.panesMarket : null;
+    const legacyPanes = parseSavedPanes(parsed.panes);
+    const panesMarket =
+      typeof parsed.panesMarket === 'string' && MARKET_ID_PATTERN.test(parsed.panesMarket) ? parsed.panesMarket : null;
     const drawings = parseDrawings(parsed.drawings);
     const indicators = parseIndicatorConfig(parsed.indicators, customIndicators);
     const crosshair = typeof parsed.crosshair === 'boolean' ? parsed.crosshair : DEFAULT_PREFS.crosshair;
     const magnet = typeof parsed.magnet === 'boolean' ? parsed.magnet : DEFAULT_PREFS.magnet;
-    return { layout, timeframes, sidebarOpen, panes, panesMarket, drawings, indicators, crosshair, magnet };
+    const workspaces = parseWorkspaces(parsed.workspaces);
+    // 旧版本没有工作区：把当前市场的视图和周期迁到工作区里。
+    if (panesMarket && !workspaces[panesMarket]) {
+      workspaces[panesMarket] = {
+        panes: legacyPanes.map((pane) => (pane ? { ...pane } : null)),
+        timeframes: { ...timeframes },
+        ranges: {},
+        activeSlot: 0,
+      };
+    }
+    const current = panesMarket ? workspaces[panesMarket] : null;
+    const currentPanes = current ? current.panes.map((pane) => (pane ? { ...pane } : null)) : legacyPanes;
+    const currentTf = current ? { ...current.timeframes } : timeframes;
+    return {
+      layout,
+      timeframes: currentTf,
+      sidebarOpen,
+      panes: currentPanes,
+      panesMarket,
+      workspaces,
+      drawings,
+      indicators,
+      crosshair,
+      magnet,
+    };
   } catch {
     return defaultPrefs();
   }
@@ -262,7 +368,13 @@ let busy = false;
 let customIndicators: CustomIndicator[] = loadCustomIndicators();
 let prefs: UiPrefs = loadPrefs();
 let panes: Array<PaneSymbol | null> = prefs.panes.map((pane) => (pane ? { ...pane } : null));
-let activeSlot = 0;
+let rangeByKey: Record<string, PaneRange> = {
+  ...(prefs.panesMarket ? prefs.workspaces[prefs.panesMarket]?.ranges ?? {} : {}),
+};
+let activeSlot = Math.min(
+  Math.max(0, prefs.panesMarket ? prefs.workspaces[prefs.panesMarket]?.activeSlot ?? 0 : 0),
+  SLOTS.length - 1,
+);
 let popoverOpen = false;
 let tfMenuOpen = -1;
 let indMenuOpen = -1;
@@ -283,7 +395,22 @@ const dailyCache = new Map<string, BarRow[]>();
 /** A 股 5 分钟历史（Baostock 长期 + 东财最近），与 1 分钟缓存分开。 */
 const fiveMinCache = new Map<string, BarRow[]>();
 
+function currentWorkspace(): MarketWorkspace {
+  return {
+    panes: panes.map((pane) => (pane ? { ...pane } : null)),
+    timeframes: { ...prefs.timeframes },
+    ranges: { ...rangeByKey },
+    activeSlot,
+  };
+}
+
 function savePrefs(): void {
+  const market = prefs.panesMarket;
+  if (market) {
+    const workspace = currentWorkspace();
+    prefs.workspaces[market] = workspace;
+    prefs.panes = workspace.panes.map((pane) => (pane ? { ...pane } : null));
+  }
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   } catch {
@@ -291,33 +418,49 @@ function savePrefs(): void {
   }
 }
 
-function persistPanes(market?: string): void {
+function persistPanes(): void {
   prefs.panes = panes.map((pane) => (pane ? { ...pane } : null));
-  prefs.panesMarket = market ?? state?.activeMarket ?? prefs.panesMarket;
   savePrefs();
 }
 
-// 恢复视图前校验：市场变了或代码已不在自选里，就把对应视图清空。
+/** 切换到某个市场：先把当前市场的视图存进工作区，再取出目标市场的工作区。 */
+function enterWorkspace(market: string): void {
+  if (prefs.panesMarket) {
+    prefs.workspaces[prefs.panesMarket] = currentWorkspace();
+  }
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    destroyPaneChart(i);
+  }
+  let workspace = prefs.workspaces[market];
+  if (!workspace) {
+    workspace = { panes: [null, null, null], timeframes: defaultTimeframes(), ranges: {}, activeSlot: 0 };
+    prefs.workspaces[market] = workspace;
+  }
+  panes = workspace.panes.map((pane) => (pane ? { ...pane } : null));
+  prefs.timeframes = { ...workspace.timeframes };
+  rangeByKey = { ...workspace.ranges };
+  activeSlot = Math.min(Math.max(0, workspace.activeSlot), layoutDef().count - 1);
+  prefs.panesMarket = market;
+  prefs.panes = panes.map((pane) => (pane ? { ...pane } : null));
+  savePrefs();
+}
+
+// 恢复视图前校验：代码已不在自选里，就把对应视图清空。
 function syncPanesWithState(): void {
   if (!state) {
     return;
   }
-  const marketChanged = prefs.panesMarket !== state.activeMarket;
   const known = new Set(state.symbols.map((row) => row.symbol));
-  let changed = marketChanged;
-  if (marketChanged) {
-    panes = [null, null, null];
-  } else {
-    panes = panes.map((pane) => {
-      if (pane && !known.has(pane.symbol)) {
-        changed = true;
-        return null;
-      }
-      return pane;
-    });
-  }
+  let changed = false;
+  panes = panes.map((pane) => {
+    if (pane && !known.has(pane.symbol)) {
+      changed = true;
+      return null;
+    }
+    return pane;
+  });
   if (changed) {
-    persistPanes(state.activeMarket);
+    persistPanes();
   }
 }
 
@@ -626,7 +769,21 @@ function buildPanes(): void {
     overlaySub.textContent = '在右侧自选列表点击代码，即可放入当前视图';
     overlayEl.append(overlayTitle, overlaySub);
     coverEl.append(watermarkEl, overlayEl);
-    body.append(chartEl, coverEl);
+    const scrollBtn = document.createElement('button');
+    scrollBtn.type = 'button';
+    scrollBtn.className = 'pane-scroll-latest';
+    scrollBtn.title = 'Scroll to the most recent bar';
+    scrollBtn.setAttribute('aria-label', 'Scroll to the most recent bar');
+    scrollBtn.innerHTML = UI_ICONS.toLatest;
+    scrollBtn.hidden = true;
+    scrollBtn.addEventListener('pointerdown', (event) => {
+      event.stopPropagation();
+    });
+    scrollBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      scrollPaneToLatest(i);
+    });
+    body.append(chartEl, coverEl, scrollBtn);
 
     el.append(head, body);
     chartGrid.append(el);
@@ -649,6 +806,7 @@ function buildPanes(): void {
       overlayEl,
       overlayTitle,
       overlaySub,
+      scrollBtn,
     });
   }
 }
@@ -1275,6 +1433,10 @@ function volumePoint(bar: BarRow): HistogramData<UTCTimestamp> {
 
 function destroyPaneChart(index: number): void {
   loadTokens[index] += 1;
+  if (fitTimers[index]) {
+    window.clearTimeout(fitTimers[index]);
+    fitTimers[index] = 0;
+  }
   paneBars[index] = [];
   const chartState = paneCharts[index];
   if (chartState) {
@@ -1342,7 +1504,117 @@ function createPaneChart(index: number, symbol: string): PaneChart {
     needsFit: false,
   };
   paneCharts[index] = chartState;
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+    syncScrollLatest(index);
+    scheduleRangeCapture();
+  });
   return chartState;
+}
+
+let prefsSaveTimer: number | null = null;
+let rangeCaptureTimer: number | null = null;
+
+/** 事件触发时图表可能还在重算（如 fitContent），稍后再读当前可见区域。 */
+function scheduleRangeCapture(): void {
+  if (rangeCaptureTimer !== null) {
+    return;
+  }
+  rangeCaptureTimer = window.setTimeout(() => {
+    rangeCaptureTimer = null;
+    captureAllRanges();
+  }, 60);
+}
+
+function schedulePrefsSave(): void {
+  if (prefsSaveTimer !== null) {
+    return;
+  }
+  prefsSaveTimer = window.setTimeout(() => {
+    prefsSaveTimer = null;
+    savePrefs();
+  }, 250);
+}
+
+/** 当前视图可见区域的保存键：槽位 + 代码 + 周期。 */
+function paneRangeKey(index: number): string {
+  const pane = panes[index];
+  const chartState = paneCharts[index];
+  if (!pane || !chartState) {
+    return '';
+  }
+  const tf = chartState.renderedTf || paneTimeframe(SLOTS[index]);
+  return `${SLOTS[index]}:${pane.symbol}:${tf}`;
+}
+
+/** 记住视图当前可见的 K 线区域（相对最后一根 K 线的偏移）。 */
+function recordPaneRange(index: number): void {
+  const chartState = paneCharts[index];
+  if (!chartState || chartState.status !== 'ready' || chartState.needsFit) {
+    return;
+  }
+  const bars = paneBars[index];
+  const n = bars.length;
+  if (n === 0) {
+    return;
+  }
+  const key = paneRangeKey(index);
+  if (!key) {
+    return;
+  }
+  const range = chartState.chart.timeScale().getVisibleLogicalRange();
+  if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) {
+    return;
+  }
+  const last = n - 1;
+  // 显示全部 K 线时只记“全部”，这样以后新增或回填历史仍能看到完整区间。
+  if (range.from <= 0.5 && range.to >= last + 4) {
+    const prevAll = rangeByKey[key];
+    if (prevAll?.all) {
+      return;
+    }
+    rangeByKey[key] = { from: 0, to: 5, all: true };
+    schedulePrefsSave();
+    return;
+  }
+  const from = Math.max(range.from - last, -(n + 50));
+  const to = Math.min(range.to - last, 200);
+  if (to - from < 2) {
+    return;
+  }
+  const prev = rangeByKey[key];
+  if (prev && !prev.all && Math.abs(prev.from - from) < 0.01 && Math.abs(prev.to - to) < 0.01) {
+    return;
+  }
+  rangeByKey[key] = { from, to };
+  schedulePrefsSave();
+}
+
+function captureAllRanges(): void {
+  for (let i = 0; i < SLOTS.length; i += 1) {
+    recordPaneRange(i);
+  }
+}
+
+/** 把保存的可见区域换算成当前图表的逻辑位置；没有保存或无效时返回 null。 */
+function savedRangeFor(index: number, n: number): { from: number; to: number } | null {
+  if (n === 0) {
+    return null;
+  }
+  const key = paneRangeKey(index);
+  const saved = key ? rangeByKey[key] : undefined;
+  if (!saved) {
+    return null;
+  }
+  if (saved.all) {
+    return { from: 0, to: n - 1 + 5 };
+  }
+  const last = n - 1;
+  const from = Math.max(last + saved.from, -(n + 50));
+  const to = Math.min(last + saved.to, n + 199);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to - from < 2 || from > last + 50) {
+    return null;
+  }
+  return { from, to };
 }
 
 function paneUsesDailyHistory(tf: string): boolean {
@@ -1366,6 +1638,8 @@ function applyChartData(index: number, symbol: string): void {
       ? mergeCn5mBars(fiveMinCache.get(symbol) ?? [], aggregateCn5mFromMinutes(barsCache.get(symbol) ?? []))
       : barsCache.get(symbol) ?? [];
   chartState.renderedTf = tf;
+  // 重设数据和恢复区域期间不记录可见区域，避免把中间状态写进保存值。
+  chartState.needsFit = true;
   const bars =
     cn5m || (tf === '1D' && state?.activeMarket === 'crypto') ? raw : aggregateBars(raw, tf);
   paneBars[index] = bars;
@@ -1383,18 +1657,109 @@ function applyChartData(index: number, symbol: string): void {
   chartState.status = 'ready';
   chartState.error = '';
   chartState.lastSource = raw[raw.length - 1]?.source ?? '';
-  chartState.needsFit = true;
-  fitPaneChart(index);
+  scheduleFitPane(index);
 }
 
-function fitPaneChart(index: number): void {
+let fitTimers = [0, 0, 0];
+
+/** setData 之后图表要过一帧才重算坐标，稍等再恢复区域或适应内容。 */
+function scheduleFitPane(index: number): void {
+  const chartState = paneCharts[index];
+  if (!chartState) {
+    return;
+  }
+  chartState.needsFit = true;
+  if (fitTimers[index]) {
+    window.clearTimeout(fitTimers[index]);
+  }
+  fitTimers[index] = window.setTimeout(() => {
+    fitTimers[index] = 0;
+    fitPaneChart(index);
+  }, 50);
+}
+
+function fitPaneChart(index: number, attempt = 0): void {
   const chartState = paneCharts[index];
   const view = paneViews[index];
   if (!chartState || chartState.status !== 'ready' || view.el.hidden) {
     return;
   }
-  chartState.needsFit = false;
-  chartState.chart.timeScale().fitContent();
+  const n = paneBars[index].length;
+  chartState.needsFit = true;
+  const ts = chartState.chart.timeScale();
+  const saved = savedRangeFor(index, n);
+  // 没有保存的区域时显示全部 K 线（与 fitContent 的结果一致：从第 0 根到最后一根加右侧偏移）。
+  const target = saved ?? (n > 0 ? { from: 0, to: n - 1 + 5 } : null);
+  if (target) {
+    try {
+      ts.setVisibleLogicalRange(target);
+    } catch {
+      // 图表尺寸异常时退回 fitContent。
+      chartState.chart.timeScale().fitContent();
+    }
+  } else {
+    chartState.chart.timeScale().fitContent();
+  }
+  if (fitTimers[index]) {
+    window.clearTimeout(fitTimers[index]);
+  }
+  fitTimers[index] = window.setTimeout(() => {
+    fitTimers[index] = 0;
+    const current = paneCharts[index];
+    if (!current || current.status !== 'ready') {
+      return;
+    }
+    const range = current.chart.timeScale().getVisibleLogicalRange();
+    const off =
+      target !== null &&
+      range !== null &&
+      (Math.abs(range.from - target.from) > 2 || Math.abs(range.to - target.to) > 2);
+    if (off && attempt < 8) {
+      fitPaneChart(index, attempt + 1);
+      return;
+    }
+    current.needsFit = false;
+    syncScrollLatest(index);
+    recordPaneRange(index);
+  }, 120);
+}
+
+/** 最新一根 K 线不在可见范围内时，显示右下角的“回到最新”箭头。 */
+function syncScrollLatest(index: number): void {
+  const view = paneViews[index];
+  if (!view) {
+    return;
+  }
+  const chartState = paneCharts[index];
+  const n = paneBars[index]?.length ?? 0;
+  let show = false;
+  if (chartState && chartState.status === 'ready' && !chartState.needsFit && !view.el.hidden && n > 0) {
+    const range = chartState.chart.timeScale().getVisibleLogicalRange();
+    if (range && Number.isFinite(range.from) && Number.isFinite(range.to)) {
+      show = range.to < n - 1 - 0.5;
+    }
+  }
+  view.scrollBtn.hidden = !show;
+}
+
+/** 回到最新一根 K 线：保持当前显示的 K 线根数，把最后一根放到右侧留白之前。 */
+function scrollPaneToLatest(index: number): void {
+  const chartState = paneCharts[index];
+  const n = paneBars[index]?.length ?? 0;
+  if (!chartState || chartState.status !== 'ready' || n === 0) {
+    return;
+  }
+  const ts = chartState.chart.timeScale();
+  const range = ts.getVisibleLogicalRange();
+  const span = range && range.to - range.from >= 2 ? range.to - range.from : Math.min(n, 120);
+  const to = n - 1 + 5;
+  const from = Math.max(to - span, -(n + 50));
+  try {
+    ts.setVisibleLogicalRange({ from, to });
+  } catch {
+    ts.scrollToRealTime();
+  }
+  // 可见区域变化的订阅会刷新按钮并记录新区域，这里不用再调用。
 }
 
 /** 同时读取主周期和 1 分钟历史：5 分钟两者都必须成功；美股 / 加密日线的 1 分钟历史可缺省。 */
@@ -1747,6 +2112,7 @@ function renderPanes(): void {
     view.overlayEl.hidden = showChart;
     view.watermarkEl.className = pane ? 'pane-watermark' : 'pane-watermark is-empty';
     view.watermarkEl.textContent = pane ? pane.symbol : 'KChart';
+    syncScrollLatest(i);
     if (showChart && chartState) {
       if (wasHidden && visible) {
         chartState.needsFit = true;
@@ -2006,13 +2372,11 @@ function render(): void {
         if (market.id === currentState.activeMarket) {
           return;
         }
+        captureAllRanges();
         barsCache.clear();
         dailyCache.clear();
         fiveMinCache.clear();
-        panes = [null, null, null];
-        activeSlot = 0;
         drawingCtl?.cancelTransient();
-        persistPanes(market.id);
         void run(() => window.kchart.switchMarket(market.id));
       });
       return button;
@@ -2152,6 +2516,20 @@ async function run(action: () => Promise<KChartResult>): Promise<boolean> {
     if (result.ok) {
       clearError();
       state = result.state;
+      if (!prefs.panesMarket) {
+        prefs.panesMarket = state.activeMarket;
+        if (!prefs.workspaces[state.activeMarket]) {
+          prefs.workspaces[state.activeMarket] = {
+            panes: panes.map((pane) => (pane ? { ...pane } : null)),
+            timeframes: { ...prefs.timeframes },
+            ranges: { ...rangeByKey },
+            activeSlot,
+          };
+        }
+        savePrefs();
+      } else if (prefs.panesMarket !== state.activeMarket) {
+        enterWorkspace(state.activeMarket);
+      }
       syncPanesWithState();
       ok = true;
     } else {
@@ -2296,6 +2674,27 @@ drawingCtl = new DrawingController({
 });
 sidebarToggle.innerHTML = UI_ICONS.sidebar;
 sidebarClose.innerHTML = UI_ICONS.close;
+
+// 关闭应用或窗口隐藏前，把各视图的可见区域和视图内容同步写入本地。
+function flushPrefs(): void {
+  if (prefsSaveTimer !== null) {
+    window.clearTimeout(prefsSaveTimer);
+    prefsSaveTimer = null;
+  }
+  if (rangeCaptureTimer !== null) {
+    window.clearTimeout(rangeCaptureTimer);
+    rangeCaptureTimer = null;
+  }
+  captureAllRanges();
+  savePrefs();
+}
+window.addEventListener('beforeunload', flushPrefs);
+window.addEventListener('pagehide', flushPrefs);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    flushPrefs();
+  }
+});
 
 window.kchart.onBar(handleLiveBar);
 window.kchart.onBarsRefreshed(handleBarsRefreshed);
